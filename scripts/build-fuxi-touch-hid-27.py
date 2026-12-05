@@ -296,7 +296,7 @@ def main():
             compile_from_record(c_rec, src, OUT / (src.stem + '.o'), extra=wifi_inc, is_cpp=False)
             wifi_objects.append(OUT / (src.stem + '.o'))
         wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
-                                                                     text=True).splitlines() if line.startswith('OBJ ')]
+                                                                     text=True, env=dict(os.environ, UNIXNU_TREE=str(ROOT))).splitlines() if line.startswith('OBJ ')]
     else:
         print(f'touch-hid: skipping WiFi objects, {wifi_dir}/include/nw_abi.h not present (Ath12kWifi driver not in this UniXNU checkout)')
 
