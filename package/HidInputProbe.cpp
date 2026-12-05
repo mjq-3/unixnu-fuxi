@@ -20,7 +20,9 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
 extern "C" void fuxi_backlight_probe(void);
+#ifdef FUXI_WIFI_OBJECTS
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
+#endif
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
 extern "C" void sheng_battery_probe(void);
 extern "C" void sheng_audio_probe(void);     // AudioProbe.cpp (iOS 17 fuxi port), after the DSP; audio=0 turns it off
@@ -175,7 +177,9 @@ void native_hid_input_probe(void) {
     native_hid_stage = 1;
     fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
     fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
+#ifdef FUXI_WIFI_OBJECTS
     sheng_wifi_probe();
+#endif
     sheng_adsp_probe();
     sheng_battery_probe();
     sheng_audio_probe();

@@ -533,7 +533,10 @@ keystore_source = DEVICE / 'package/KeyStoreProbe.cpp'
 gpu_probe_source = DEVICE / 'package/GpuPowerProbe.cpp'
 thermal_probe_source = DEVICE / 'package/ThermalProbe.cpp'
 cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
-compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
+# LegacyDisplayProbe prints the WiFi bring-up words when the WiFi objects are built; the extern
+# declarations and the print are behind FUXI_WIFI_OBJECTS so the archive still links without them.
+wifi_define = ['-DFUXI_WIFI_OBJECTS'] if os.environ.get('FUXI_WIFI_OBJECTS') == '1' else []
+compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include'), *wifi_define])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
 adreno_stubs = '' if native_adreno else '''
