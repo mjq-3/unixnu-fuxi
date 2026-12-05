@@ -26,6 +26,25 @@ sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 
+
+def wifi_selected(device, default=False):
+    """True when board.toml [components] lists Ath12kWifi (or FUXI_WIFI_OBJECTS overrides it).
+
+    The board file is the single source of truth: it decides the component fetch and the wifi=5
+    argument, so it must also decide these objects and the probes that reference them. Keeping the
+    three in one place is what stops 'objects off, symbols still referenced' link failures.
+    """
+    override = os.environ.get('FUXI_WIFI_OBJECTS')
+    if override is not None:
+        return override == '1'
+    board = Path(device) / 'board.toml'
+    try:
+        import tomllib
+        components = tomllib.loads(board.read_text()).get('components', {}).get('include', [])
+    except Exception:
+        return default
+    return 'Ath12kWifi' in components
+
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
     raise SystemExit(f'fuxi touch+HID builder supports arm64e iOS 27 (24A446), got {ARCH} {IOS_VERSION} {BUILD}')
@@ -269,7 +288,7 @@ def main():
     touch_inc = ['-I', pkg, '-I', fts_refer, '-I', geni_spi_dir]
     # HidInputProbe starts the WiFi probe when the WiFi objects are built; the reference and the call
     # are behind FUXI_WIFI_OBJECTS so the archive still links without WifiProbe/MhiBoot.
-    wifi_define = ['-DFUXI_WIFI_OBJECTS'] if os.environ.get('FUXI_WIFI_OBJECTS') == '1' else []
+    wifi_define = ['-DFUXI_WIFI_OBJECTS'] if wifi_selected(DEVICE) else []
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg, *wifi_define], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiButtonProbe.cpp', OUT / 'FuxiButtonProbe.o', extra=['-I', pkg], is_cpp=True)
@@ -283,15 +302,15 @@ def main():
     # WiFi (Ath12kWifi + the sheng UniXNU-sheng@1dea4c6 board code, boot-arg wifi=5): WifiProbe drives PCIe0, the WCN7850 power and
     # MHI; WifiNet is the iOS network interface, registered late like the brightness service. Ported sources keep sheng's warnings.
     #
-    # Gated on FUXI_WIFI_OBJECTS=1 so the archive can be built without the Ath12kWifi component. This
-    # archive also carries touch, buttons, backlight and USB, and those must not be blocked while the
-    # ath12k source import is still settling. Set board.toml [components] to include Ath12kWifi and pass
-    # the environment variable (or wifi=5 plus the variable) to build the Wi-Fi objects again.
+    # Selected by board.toml itself: [components] listing Ath12kWifi is the single source of truth, so the same file decides whether
+    # the component is fetched, whether wifi=5 is passed, and whether these objects and the probes that print them are built.
+    # FUXI_WIFI_OBJECTS=1 forces the objects on, FUXI_WIFI_OBJECTS=0 forces them off, for a one-off experiment either way.
     wifi_objects = []
-    if os.environ.get('FUXI_WIFI_OBJECTS') == '1':
+    wish_wifi = wifi_selected(DEVICE)
+    if wish_wifi:
         wifi_dir = Path(os.environ.get('ATH12K_WIFI_DIR') or ROOT / 'drivers/Ath12kWifi')
         if not (wifi_dir / 'include/nw_abi.h').is_file():
-            raise SystemExit(f'FUXI_WIFI_OBJECTS=1 but {wifi_dir}/include/nw_abi.h is missing; fetch the Ath12kWifi component first')
+            raise SystemExit(f'board.toml selects Ath12kWifi but {wifi_dir}/include/nw_abi.h is missing; fetch the component first')
         wifi_inc = ['-I', pkg, '-I', wifi_dir / 'include', '-Wno-error', '-w']
         compile_from_record(cxx_rec, pkg / 'WifiProbe.cpp', OUT / 'WifiProbe.o', extra=wifi_inc, is_cpp=True)
         compile_from_record(cxx_rec, pkg / 'WifiNet.cpp', OUT / 'WifiNet.o', extra=wifi_inc, is_cpp=True)
@@ -304,7 +323,7 @@ def main():
         wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                      text=True, env=dict(os.environ, UNIXNU_TREE=str(ROOT))).splitlines() if line.startswith('OBJ ')]
     else:
-        print('touch-hid: WiFi objects disabled (FUXI_WIFI_OBJECTS != 1); touch, buttons, backlight and USB only')
+        print('touch-hid: WiFi objects off (board.toml [components] has no Ath12kWifi); touch, buttons, backlight and USB only')
 
     # Audio DSP and battery (docs/zh/porting/power sections 2 and 4; UniXNU-sheng sources, fuxi's 0x6080000 ADSP carveout as on iOS 17):
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.

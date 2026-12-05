@@ -21,6 +21,24 @@ sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 
+
+def wifi_selected(device, default=False):
+    """True when board.toml [components] lists Ath12kWifi (or FUXI_WIFI_OBJECTS overrides it).
+
+    LegacyDisplayProbe prints the WifiProbe words every sampling round, so this archive must agree
+    with the board file that also decides the component fetch, the wifi=5 argument and the objects.
+    """
+    override = os.environ.get('FUXI_WIFI_OBJECTS')
+    if override is not None:
+        return override == '1'
+    board = Path(device) / 'board.toml'
+    try:
+        import tomllib
+        components = tomllib.loads(board.read_text()).get('components', {}).get('include', [])
+    except Exception:
+        return default
+    return 'Ath12kWifi' in components
+
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or BUILD != '24A446':
     raise SystemExit(f'fuxi legacy display builder supports arm64e iOS 27 (24A446), got {ARCH} {IOS_VERSION} {BUILD}')
@@ -535,7 +553,7 @@ thermal_probe_source = DEVICE / 'package/ThermalProbe.cpp'
 cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
 # LegacyDisplayProbe prints the WiFi bring-up words when the WiFi objects are built; the extern
 # declarations and the print are behind FUXI_WIFI_OBJECTS so the archive still links without them.
-wifi_define = ['-DFUXI_WIFI_OBJECTS'] if os.environ.get('FUXI_WIFI_OBJECTS') == '1' else []
+wifi_define = ['-DFUXI_WIFI_OBJECTS'] if wifi_selected(DEVICE) else []
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include'), *wifi_define])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
