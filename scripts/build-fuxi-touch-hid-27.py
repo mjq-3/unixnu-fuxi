@@ -280,9 +280,9 @@ def main():
     # WiFi (Ath12kWifi + the sheng UniXNU-sheng@1dea4c6 board code, boot-arg wifi=5): WifiProbe drives PCIe0, the WCN7850 power and
     # MHI; WifiNet is the iOS network interface, registered late like the brightness service. Ported sources keep sheng's warnings.
     #
-    # Optional on this tree: the Ath12kWifi kernel driver lives in the UniXNU checkout, and our fork does not carry it yet. Without it the
-    # wifi objects (and therefore the whole libFuxiTouchHid.a, which also holds touch, buttons, backlight and USB) must not block the build,
-    # so the block is skipped unless the driver is present. Set ATH12K_WIFI_DIR or add drivers/Ath12kWifi to enable it.
+    # drivers/Ath12kWifi is the UniXNU component pinned in components.toml (revision f6bf561, upstream HEAD carries later cryptography
+    # and supplicant work); it is installed into the UniXNU checkout by `unixnu fetch`. The guard keeps the build usable on a tree that
+    # does not have it, because this archive also carries touch, buttons, backlight and USB.
     wifi_dir = Path(os.environ.get('ATH12K_WIFI_DIR') or ROOT / 'drivers/Ath12kWifi')
     wifi_objects = []
     if (wifi_dir / 'include/nw_abi.h').is_file():
