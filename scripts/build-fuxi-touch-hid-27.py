@@ -280,12 +280,15 @@ def main():
     # WiFi (Ath12kWifi + the sheng UniXNU-sheng@1dea4c6 board code, boot-arg wifi=5): WifiProbe drives PCIe0, the WCN7850 power and
     # MHI; WifiNet is the iOS network interface, registered late like the brightness service. Ported sources keep sheng's warnings.
     #
-    # drivers/Ath12kWifi is the UniXNU component pinned in components.toml (revision f6bf561, upstream HEAD carries later cryptography
-    # and supplicant work); it is installed into the UniXNU checkout by `unixnu fetch`. The guard keeps the build usable on a tree that
-    # does not have it, because this archive also carries touch, buttons, backlight and USB.
-    wifi_dir = Path(os.environ.get('ATH12K_WIFI_DIR') or ROOT / 'drivers/Ath12kWifi')
+    # Gated on FUXI_WIFI_OBJECTS=1 so the archive can be built without the Ath12kWifi component. This
+    # archive also carries touch, buttons, backlight and USB, and those must not be blocked while the
+    # ath12k source import is still settling. Set board.toml [components] to include Ath12kWifi and pass
+    # the environment variable (or wifi=5 plus the variable) to build the Wi-Fi objects again.
     wifi_objects = []
-    if (wifi_dir / 'include/nw_abi.h').is_file():
+    if os.environ.get('FUXI_WIFI_OBJECTS') == '1':
+        wifi_dir = Path(os.environ.get('ATH12K_WIFI_DIR') or ROOT / 'drivers/Ath12kWifi')
+        if not (wifi_dir / 'include/nw_abi.h').is_file():
+            raise SystemExit(f'FUXI_WIFI_OBJECTS=1 but {wifi_dir}/include/nw_abi.h is missing; fetch the Ath12kWifi component first')
         wifi_inc = ['-I', pkg, '-I', wifi_dir / 'include', '-Wno-error', '-w']
         compile_from_record(cxx_rec, pkg / 'WifiProbe.cpp', OUT / 'WifiProbe.o', extra=wifi_inc, is_cpp=True)
         compile_from_record(cxx_rec, pkg / 'WifiNet.cpp', OUT / 'WifiNet.o', extra=wifi_inc, is_cpp=True)
@@ -298,7 +301,7 @@ def main():
         wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                      text=True, env=dict(os.environ, UNIXNU_TREE=str(ROOT))).splitlines() if line.startswith('OBJ ')]
     else:
-        print(f'touch-hid: skipping WiFi objects, {wifi_dir}/include/nw_abi.h not present (Ath12kWifi driver not in this UniXNU checkout)')
+        print('touch-hid: WiFi objects disabled (FUXI_WIFI_OBJECTS != 1); touch, buttons, backlight and USB only')
 
     # Audio DSP and battery (docs/zh/porting/power sections 2 and 4; UniXNU-sheng sources, fuxi's 0x6080000 ADSP carveout as on iOS 17):
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
