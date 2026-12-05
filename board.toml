@@ -172,6 +172,21 @@ kernel_args = [
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
+#
+# Dual boot: a menu entry that hands control back to Android.
+#
+# The entry loads BootAndroidApp from the firmware volume by GUID (same GUID
+# as mi8-dualboot-lab's Reboot2PayloadApp, ported to write the standard AOSP
+# BCB instead of a private RAM magic), which sets misc's command field to
+# "bootonce-boot_a" and warm-resets. The stock ABL then loads boot_a once;
+# the next ordinary reboot returns to the default slot.
+#
+# Remove this section to get a single-entry (iOS only) menu back.
+#
+[payload.android]
+title = "Android"
+efi_fv_guid = "801a189c-e4a4-4195-85c2-64c5450a15ee"
+
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
 unixnu = "../UniXNU"
