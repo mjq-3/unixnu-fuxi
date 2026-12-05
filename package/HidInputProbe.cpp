@@ -18,6 +18,12 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" void fuxi_buttons_probe(void);
+extern "C" void fuxi_backlight_probe(void);
+extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
+extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
+extern "C" void sheng_battery_probe(void);
+extern "C" void sheng_audio_probe(void);     // AudioProbe.cpp (iOS 17 fuxi port), after the DSP; audio=0 turns it off
 
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -36,8 +42,7 @@ extern volatile uint32_t native_legacy_transfer_calls;
 volatile uint64_t *native_touch_report_ring;
 volatile uint32_t native_touch_report_count;
 
-// Strong no-op stub for optional hardware button sink referenced by NativeHidInput.cpp.
-void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
+// native_buttons_set_sink is provided by FuxiButtonProbe.cpp (PMIC power/volume keys).
 
 static unsigned autoConfigured, autoFirst, autoCount, autoInterval, autoSent;
 static uint64_t autoNext, autoFrequency;
@@ -168,6 +173,12 @@ void native_hid_input_probe(void) {
     if (!PE_parse_boot_argn("offline-hid-input", &enabled, sizeof(enabled)) || enabled != 1) return;
     if (native_hid_stage) return;
     native_hid_stage = 1;
+    fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
+    fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
+    sheng_wifi_probe();
+    sheng_adsp_probe();
+    sheng_battery_probe();
+    sheng_audio_probe();
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",

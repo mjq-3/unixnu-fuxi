@@ -269,6 +269,61 @@ def main():
     touch_inc = ['-I', pkg, '-I', fts_refer, '-I', geni_spi_dir]
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiButtonProbe.cpp', OUT / 'FuxiButtonProbe.o', extra=['-I', pkg], is_cpp=True)
+    # Panel brightness (DSI DCS, boot-arg backlight=1): the service's static initializer runs from FuxiBacklightProbe between
+    # preModLoad and postModLoad, so it is taken out of __mod_init_func and made global, as for NativeHidInput.
+    compile_from_record(cxx_rec, pkg / 'FuxiBacklight.cpp', OUT / 'FuxiBacklight.o', extra=['-I', pkg], is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiBacklightProbe.cpp', OUT / 'FuxiBacklightProbe.o', extra=['-I', pkg], is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiBacklight.cpp', OUT / 'FuxiBacklight.o', OUT / 'FuxiBacklight.late.o'])
+
+    # WiFi (Ath12kWifi + the sheng UniXNU-sheng@1dea4c6 board code, boot-arg wifi=5): WifiProbe drives PCIe0, the WCN7850 power and
+    # MHI; WifiNet is the iOS network interface, registered late like the brightness service. Ported sources keep sheng's warnings.
+    #
+    # Optional on this tree: the Ath12kWifi kernel driver lives in the UniXNU checkout, and our fork does not carry it yet. Without it the
+    # wifi objects (and therefore the whole libFuxiTouchHid.a, which also holds touch, buttons, backlight and USB) must not block the build,
+    # so the block is skipped unless the driver is present. Set ATH12K_WIFI_DIR or add drivers/Ath12kWifi to enable it.
+    wifi_dir = Path(os.environ.get('ATH12K_WIFI_DIR') or ROOT / 'drivers/Ath12kWifi')
+    wifi_objects = []
+    if (wifi_dir / 'include/nw_abi.h').is_file():
+        wifi_inc = ['-I', pkg, '-I', wifi_dir / 'include', '-Wno-error', '-w']
+        compile_from_record(cxx_rec, pkg / 'WifiProbe.cpp', OUT / 'WifiProbe.o', extra=wifi_inc, is_cpp=True)
+        compile_from_record(cxx_rec, pkg / 'WifiNet.cpp', OUT / 'WifiNet.o', extra=wifi_inc, is_cpp=True)
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp', OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
+        wifi_objects = [OUT / 'WifiProbe.o', OUT / 'WifiNet.late.o']
+        for src in (pkg / 'MhiBoot.c', pkg / 'FuxiWifiGlue.c'):
+            compile_from_record(c_rec, src, OUT / (src.stem + '.o'), extra=wifi_inc, is_cpp=False)
+            wifi_objects.append(OUT / (src.stem + '.o'))
+        wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
+                                                                     text=True).splitlines() if line.startswith('OBJ ')]
+    else:
+        print(f'touch-hid: skipping WiFi objects, {wifi_dir}/include/nw_abi.h not present (Ath12kWifi driver not in this UniXNU checkout)')
+
+    # Audio DSP and battery (docs/zh/porting/power sections 2 and 4; UniXNU-sheng sources, fuxi's 0x6080000 ADSP carveout as on iOS 17):
+    # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
+    adsp_inc = ['-I', pkg, '-Wno-error', '-w']
+    adsp_objects = []
+    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe'):
+        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=True)
+        adsp_objects.append(OUT / (stem + '.o'))
+    compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', OUT / 'ShengBattery.o', OUT / 'ShengBattery.late.o'])
+    adsp_objects.append(OUT / 'ShengBattery.late.o')
+    # audio (iOS 17 fuxi port: CS35L41 amplifiers): the audio service registers late, as ShengBattery
+    compile_from_record(cxx_rec, pkg / 'ShengAudioService.cpp', OUT / 'ShengAudioService.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
+    adsp_objects.append(OUT / 'ShengAudioService.late.o')
+    for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth', 'FuxiUcsiStubs',
+                 'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
+        compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
+        adsp_objects.append(OUT / (stem + '.o'))
+    # the firmware reader goes through the VFS: BSD flags
+    bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+    compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
+    adsp_objects.append(OUT / 'AdspFirmware.o')
 
     c_objects = []
     for src in (
@@ -289,7 +344,12 @@ def main():
         OUT / 'hid-addresses.o',
         OUT / 'HidInputProbe.o',
         OUT / 'FuxiTouchProbe.o',
+        OUT / 'FuxiButtonProbe.o',
+        OUT / 'FuxiBacklight.late.o',
+        OUT / 'FuxiBacklightProbe.o',
         *c_objects,
+        *wifi_objects,
+        *adsp_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({

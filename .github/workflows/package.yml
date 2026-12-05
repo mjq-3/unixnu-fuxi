@@ -40,12 +40,12 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: mjq-3/UniXNU
+          repository: Mrioosts/UniXNU
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: mjq-3/uefi-fuxi
+          repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
       - name: tools
