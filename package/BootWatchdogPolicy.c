@@ -63,6 +63,119 @@ static int append_job_state(const char **cursor, int disabled) {
 
 static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
 
+
+// Managed keyboard preferences (ported from Kerfand/UniXNU-Fuxi-Arm64e-iOS17
+// package/BootWatchdogPolicy.c, gated here on owner-staged-apps=1 because that flag means the
+// Data seed skipped first-boot migration, i.e. Setup never ran). Without the key the device
+// reports no dictation support, so -[UIKeyboardInputModeController
+// updateEnabledDictationLanguages:] never stores one and every -[UIKeyboardInputMode
+// dictationLanguage] (each layout, each AFDictationConnection availability callback) recomputes
+// all input modes through TextInput (TIGetDefaultInputModesForLanguage). The keyboard host then
+// spins on its main thread and the UI freezes on the first key press. Answering the managed read
+// with all-false values stops that walk at isDictationLanguageEnabled:.
+static const char keyboard_prefs_body[] =
+ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN"
+ "\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Dictat"
+ "ionLanguagesEnabled</key><dict><key>ar-AE</key><false/><key>ar_AE</key><false/><key>ar-SA</key><"
+ "false/><key>ar_SA</key><false/><key>ca-ES</key><false/><key>ca_ES</key><false/><key>cs-CZ</key><"
+ "false/><key>cs_CZ</key><false/><key>da-DK</key><false/><key>da_DK</key><false/><key>de-AT</key><"
+ "false/><key>de_AT</key><false/><key>de-CH</key><false/><key>de_CH</key><false/><key>de-DE</key><"
+ "false/><key>de_DE</key><false/><key>el-GR</key><false/><key>el_GR</key><false/><key>en-AE</key><"
+ "false/><key>en_AE</key><false/><key>en-AU</key><false/><key>en_AU</key><false/><key>en-CA</key><"
+ "false/><key>en_CA</key><false/><key>en-CN</key><false/><key>en_CN</key><false/><key>en-GB</key><"
+ "false/><key>en_GB</key><false/><key>en-ID</key><false/><key>en_ID</key><false/><key>en-IE</key><"
+ "false/><key>en_IE</key><false/><key>en-IN</key><false/><key>en_IN</key><false/><key>en-NZ</key><"
+ "false/><key>en_NZ</key><false/><key>en-PH</key><false/><key>en_PH</key><false/><key>en-SA</key><"
+ "false/><key>en_SA</key><false/><key>en-SG</key><false/><key>en_SG</key><false/><key>en-US</key><"
+ "false/><key>en_US</key><false/><key>en-ZA</key><false/><key>en_ZA</key><false/><key>es-CL</key><"
+ "false/><key>es_CL</key><false/><key>es-CO</key><false/><key>es_CO</key><false/><key>es-ES</key><"
+ "false/><key>es_ES</key><false/><key>es-MX</key><false/><key>es_MX</key><false/><key>es-US</key><"
+ "false/><key>es_US</key><false/><key>fi-FI</key><false/><key>fi_FI</key><false/><key>fr-BE</key><"
+ "false/><key>fr_BE</key><false/><key>fr-CA</key><false/><key>fr_CA</key><false/><key>fr-CH</key><"
+ "false/><key>fr_CH</key><false/><key>fr-FR</key><false/><key>fr_FR</key><false/><key>he-IL</key><"
+ "false/><key>he_IL</key><false/><key>hi-IN</key><false/><key>hi_IN</key><false/><key>hr-HR</key><"
+ "false/><key>hr_HR</key><false/><key>hu-HU</key><false/><key>hu_HU</key><false/><key>id-ID</key><"
+ "false/><key>id_ID</key><false/><key>it-CH</key><false/><key>it_CH</key><false/><key>it-IT</key><"
+ "false/><key>it_IT</key><false/><key>ja-JP</key><false/><key>ja_JP</key><false/><key>ko-KR</key><"
+ "false/><key>ko_KR</key><false/><key>ms-MY</key><false/><key>ms_MY</key><false/><key>nb-NO</key><"
+ "false/><key>nb_NO</key><false/><key>nl-BE</key><false/><key>nl_BE</key><false/><key>nl-NL</key><"
+ "false/><key>nl_NL</key><false/><key>pl-PL</key><false/><key>pl_PL</key><false/><key>pt-BR</key><"
+ "false/><key>pt_BR</key><false/><key>pt-PT</key><false/><key>pt_PT</key><false/><key>ro-RO</key><"
+ "false/><key>ro_RO</key><false/><key>ru-RU</key><false/><key>ru_RU</key><false/><key>sk-SK</key><"
+ "false/><key>sk_SK</key><false/><key>sv-SE</key><false/><key>sv_SE</key><false/><key>th-TH</key><"
+ "false/><key>th_TH</key><false/><key>tr-TR</key><false/><key>tr_TR</key><false/><key>uk-UA</key><"
+ "false/><key>uk_UA</key><false/><key>vi-VN</key><false/><key>vi_VN</key><false/><key>wuu-CN</key>"
+ "<false/><key>wuu_CN</key><false/><key>yue-CN</key><false/><key>yue_CN</key><false/><key>zh-CN</k"
+ "ey><false/><key>zh_CN</key><false/><key>zh-HK</key><false/><key>zh_HK</key><false/><key>zh-TW</k"
+ "ey><false/><key>zh_TW</key><false/><key>en</key><false/><key>zh</key><false/><key>zh-Hans</key><"
+ "false/><key>zh_Hans</key><false/><key>zh-Hant</key><false/><key>zh_Hant</key><false/><key>zh-Han"
+ "s-CN</key><false/><key>zh-Hans_CN</key><false/><key>zh_Hans_CN</key><false/><key>zh_Hans-CN</key"
+ "><false/><key>zh-Hant-TW</key><false/><key>zh-Hant_TW</key><false/><key>zh-Hant-HK</key><false/>"
+ "<key>zh-Hant_HK</key><false/><key>yue-Hant-CN</key><false/><key>yue-Hant_CN</key><false/><key>yu"
+ "e_Hant_CN</key><false/><key>ja</key><false/><key>ko</key><false/><key>fr</key><false/><key>de</k"
+ "ey><false/><key>es</key><false/><key>it</key><false/><key>ru</key><false/><key>pt</key><false/><"
+ "key>ar</key><false/></dict></dict></plist>\n";
+
+// The dictation master switch lives in com.apple.assistant.support; a managed copy answers the
+// cfprefsd lookup UIKeyboardInputMode performs at every keyboard bring-up.
+static const char assistant_support_body[] =
+ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN"
+ "\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Dictat"
+ "ion Enabled</key><false/><key>Assistant Enabled</key><false/><key>Siri Data Sharing Opt-In Statu"
+ "s</key><integer>2</integer></dict></plist>\n";
+
+// Write one managed plist: mkdir the parent, O_TRUNC the file, then verify owner, mode and length
+// as the launchd policy writer below does. scratch+0x200 is the staging slot.
+static int write_managed_plist(proc_t p, uint64_t scratch, const char *directory, const char *path, const char *body) {
+ int32_t result = 0;
+ int error = copyout(directory, scratch, strlen(directory) + 1);
+ if (error) return error;
+ struct mkdir_args md = {.path = scratch, .mode = 0755};
+ error = mkdir(p, &md, &result);
+ if (error && error != EEXIST) return error;
+ if ((error = copyout(path, scratch, strlen(path) + 1))) return error;
+ struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+ if ((error = open(p, &op, &result))) return error;
+ int fd = result;
+ for (size_t sent = 0, total = strlen(body); sent < total;) {
+  size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
+  if ((error = copyout(body + sent, scratch + 0x200, piece))) goto done;
+  struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
+  user_ssize_t written = 0;
+  if ((error = write(p, &wr, &written))) goto done;
+  if (written != (user_ssize_t)piece) { error = EIO; goto done; }
+  sent += piece;
+ }
+ struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+ if ((error = fchown(p, &owner, &result))) goto done;
+ struct fchmod_args mode = {.fd = fd, .mode = 0644};
+ if ((error = fchmod(p, &mode, &result))) goto done;
+ {
+  struct fsync_args sync = {.fd = fd};
+  if ((error = fsync(p, &sync, &result))) goto done;
+ }
+done:
+ {
+  struct close_args cl = {.fd = fd};
+  int e = sys_close(p, &cl, &result);
+  if (!error) error = e;
+ }
+ return error;
+}
+
+static int fuxi_keyboard_preferences(proc_t p, uint64_t scratch) {
+ int staged = 0;
+ PE_parse_boot_argn("owner-staged-apps", &staged, sizeof(staged));
+ if (staged != 1) return 0;
+ static const char directory[] = "/private/var/Managed Preferences/mobile";
+ static const char keyboard_path[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
+ static const char assistant_path[] = "/private/var/Managed Preferences/mobile/com.apple.assistant.support.plist";
+ int a = write_managed_plist(p, scratch, directory, keyboard_path, keyboard_prefs_body);
+ int b = write_managed_plist(p, scratch, directory, assistant_path, assistant_support_body);
+ printf("fuxi keyboard prefs: keyboard %d assistant %d\n", a, b);
+ return a ? a : b;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p = process;
  int enabled = 0, error = 0, fd = -1;
@@ -91,6 +204,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   printf("fuxi setup flags reset failed: %d\n", error);
   return error;
  }
+ fuxi_keyboard_preferences(p, scratch);
  if (!enabled && !jobs[0] && !enable_jobs[0] && !lite) {
   sheng_watchdog_policy_status = 0;
   return 0;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Xiaomi 13 (fuxi) live stall/CPU/memory diagnostic snapshot over USB serial.
+// Xiaomi 13 (fuxi) live stall/CPU/memory/stack diagnostic snapshot over USB serial.
 // Compiled with Mach private headers (osfmk/DEVELOPMENT/startup.o.json) by build-sheng-source-storage.py.
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -8,6 +8,10 @@
 #include <kern/misc_protos.h>
 #include <machine/machine_routines.h>
 #include <arm/thread.h>
+#include <vm/vm_map.h>
+#if __has_include(<vm/vm_map_xnu.h>)
+#include <vm/vm_map_xnu.h>
+#endif
 #include <ipc/ipc_space.h>
 #include <ipc/ipc_port.h>
 #include <pexpert/pexpert.h>
@@ -22,7 +26,7 @@
 // Exact private BSD process ABI (do not mix BSD headers with Mach-private headers).
 struct proc;
 typedef struct proc *proc_t;
-extern char *proc_best_name(proc_t);
+extern const char *proc_best_name(struct proc *);
 extern int proc_pid(proc_t);
 extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
@@ -98,6 +102,7 @@ struct fuxi_watch_row {
 	int64_t main_trap;
 	uint64_t main_opt;
 	unsigned main_dest_port;
+	unsigned main_rcv_port;
 	int main_peer_pid;
 	/* Hottest non-main thread in this watched process */
 	int has_hot;
@@ -173,7 +178,7 @@ insert_top_cpu(struct fuxi_snap_ctx *ctx, const struct fuxi_cpu_row *row)
 }
 
 static void
-insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp_bytes, unsigned threads)
+insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp_bytes, unsigned nthreads)
 {
 	if (!fp_bytes) {
 		return;
@@ -186,7 +191,7 @@ insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp
 			strlcpy(ctx->top_mem[i].name, name ? name : "?", sizeof(ctx->top_mem[i].name));
 			ctx->top_mem[i].pid = pid;
 			ctx->top_mem[i].fp_bytes = fp_bytes;
-			ctx->top_mem[i].threads = threads;
+			ctx->top_mem[i].threads = nthreads;
 			return;
 		}
 	}
@@ -277,9 +282,16 @@ scan_proc(proc_t p, void *arg)
 	const unsigned total_thr = (unsigned)task->thread_count;
 	const unsigned slide = task->task_shared_region_slide;
 	ipc_space_t space = NULL;
-	if (widx >= 0 && task->itk_space) {
-		space = task->itk_space;
-		is_reference(space);
+	vm_map_t map = NULL;
+	if (widx >= 0) {
+		if (task->itk_space) {
+			space = task->itk_space;
+			is_reference(space);
+		}
+		if (task->map) {
+			map = task->map;
+			vm_map_reference(map);
+		}
 	}
 
 	struct fuxi_watch_row *wr = (widx >= 0) ? &ctx->watched[widx] : NULL;
@@ -311,9 +323,9 @@ scan_proc(proc_t p, void *arg)
 		const uint64_t wait_ev = (uint64_t)thread->wait_event;
 		const uint64_t cont = (uint64_t)thread->continuation;
 		const uint64_t now_cpu = recount_thread_time_mach(thread);
-		uint64_t pc = 0, lr = 0, opt = 0, fp = 0;
+		uint64_t pc = 0, lr = 0, fp = 0, opt = 0;
 		int64_t trap = 0;
-		unsigned dest_port = 0;
+		unsigned dest_port = 0, rcv_port = 0;
 		arm_saved_state_t *upcb = thread->machine.upcb;
 		if (upcb && is_saved_state64(upcb)) {
 			pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
@@ -322,6 +334,7 @@ scan_proc(proc_t p, void *arg)
 			trap = (int64_t)get_saved_state_reg(upcb, 16);
 			opt = (uint64_t)get_saved_state_reg(upcb, 1);
 			dest_port = (unsigned)get_saved_state_reg(upcb, 3);
+			rcv_port = (unsigned)(get_saved_state_reg(upcb, 5) >> 32);
 		}
 		ml_set_interrupts_enabled(irq);
 		// Probe: the GPU addon plugin names a parked thread "fx ..." with its status bar hook state (build-fuxi-gpu-addon.py).
@@ -337,7 +350,7 @@ scan_proc(proc_t p, void *arg)
 		}
 
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
-		if (delta) {
+		if (delta && !(st & TH_IDLE)) {
 			struct fuxi_cpu_row crow;
 			memset(&crow, 0, sizeof(crow));
 			strlcpy(crow.name, name ? name : "?", sizeof(crow.name));
@@ -353,7 +366,7 @@ scan_proc(proc_t p, void *arg)
 
 		if (wr) {
 			wr->proc_delta_mach += delta;
-			if (st & TH_RUN) {
+			if ((st & TH_RUN) && !(st & TH_IDLE)) {
 				++wr->running;
 			}
 			if (visited == 1) {
@@ -371,6 +384,7 @@ scan_proc(proc_t p, void *arg)
 				wr->main_trap = trap;
 				wr->main_opt = opt;
 				wr->main_dest_port = dest_port;
+				wr->main_rcv_port = rcv_port;
 			} else if (delta > wr->hot_delta_mach) {
 				wr->has_hot = 1;
 				wr->hot_tid = tid;
@@ -389,12 +403,22 @@ scan_proc(proc_t p, void *arg)
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
 		ipc_port_t port = IP_NULL;
 		if (ipc_port_translate_send(space, wr->main_dest_port, &port) == KERN_SUCCESS) {
-			wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
+			if (ip_in_space(port, ipc_space_kernel)) {
+				wr->main_peer_pid = 0;
+			} else {
+				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
+			}
 			ip_mq_unlock(port);
 		}
 	}
 	if (space) {
 		is_release(space);
+	}
+
+	/* The main thread's user call chain is walked when the row is printed (fuxi_print_user_stack), so nothing
+	 * is collected here: the walk costs a vm_map_read_user per frame and only a blocked main thread needs it. */
+	if (map) {
+		vm_map_deallocate(map);
 	}
 
 	insert_top_mem(ctx, name, pid, fp_bytes, total_thr);
@@ -416,7 +440,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
 	    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
 
-	/* Top 5 CPU threads over the last interval (skipped on baseline gen==1) */
+	/* Top 5 active CPU threads over the last interval (skipped on baseline gen==1) */
 	if (gSnap.gen > 1) {
 		for (unsigned i = 0; i < FUXI_TOP_CPU; ++i) {
 			const struct fuxi_cpu_row *r = &gSnap.top_cpu[i];
@@ -445,7 +469,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 	printf("\n");
 
-	/* Watched UI processes: main thread + any hot helper thread */
+	/* Watched UI processes: main thread + peer resolution + user stack + hot helper thread */
 	for (unsigned i = 0; i < FUXI_WATCHED; ++i) {
 		const struct fuxi_watch_row *w = &gSnap.watched[i];
 		if (!w->present) {
@@ -462,13 +486,14 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
-		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld opt=0x%llx peer=%s[%d] hint=%u ev=0x%llx cont=0x%llx pc=0x%llx lr=0x%llx\n",
+		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d] hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
 		    (long long)w->main_trap, (unsigned long long)w->main_opt,
+		    w->main_dest_port, w->main_rcv_port,
 		    peer_buf, w->main_peer_pid, w->main_hint,
-		    (unsigned long long)w->main_wait_ev, (unsigned long long)w->main_cont,
+		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
 		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
 		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.

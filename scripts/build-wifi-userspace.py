@@ -68,10 +68,11 @@ def main():
         if source.is_file():
             data = source.read_bytes()
         else:
-            from urllib.parse import quote
-            proj = quote(firmware_identity['repository'].rstrip('/').split('gitlab.com/')[-1], safe='')
-            fpath = quote(firmware_identity['directory'].strip('/') + '/' + name, safe='')
-            url = f"https://gitlab.com/api/v4/projects/{proj}/repository/files/{fpath}/raw?ref={firmware_identity['revision']}"
+            url = (
+                firmware_identity['repository'].rstrip('/') + '/-/raw/'
+                + firmware_identity['revision'] + '/'
+                + firmware_identity['directory'].strip('/') + '/' + name
+            )
             req = urllib.request.Request(url, headers={'User-Agent': 'UniXNU-fuxi/1.0'})
             with urllib.request.urlopen(req, timeout=120) as response:
                 data = response.read()
