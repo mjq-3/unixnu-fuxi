@@ -657,6 +657,10 @@ bool start() {
         fail(StDtb, rc); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StDtb);
+    // fuxi: print the firmware span and every segment destination before the live load, so a stall inside loadSegments shows
+    // whether the region is large enough (fitsReg) and which segment address it stopped at, without the read-only adsp=1 boot.
+    logImageLayout("dtb", dtb, kDtbBase, kDtbSize);
+    logImageLayout("adsp", adsp, kAdspBase, kAdspSize);
     if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
         fail(StLoaded, rc); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
