@@ -122,7 +122,7 @@ evidence = []
 [[area]]
 id = "network"
 status = "planned"
-components = []
+components = ["Ath12kWifi"]
 paths = ["drivers/Ath12kWifi", "package/*Wifi*", "package/*Bluetooth*", "package/MhiBoot*", "scripts/*wifi*", "scripts/*mhi*"]
 inputs = ["Identify the network hardware, resources and existing component interfaces for this board."]
 configuration = ["Record the board.toml fields, DTS properties and defconfig values used for network."]
