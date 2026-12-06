@@ -205,6 +205,7 @@ def adapt_fuxi_plugin(source):
     source += r'''
 #include <objc/runtime.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 static BOOL (*fuxiOriginalInitBLControl)(id, SEL, long long);
 static BOOL fuxiInitBLControl(id self, SEL command, long long mode) {
     return fuxiOriginalInitBLControl(self, command, mode == 3 ? 1 : mode);
@@ -453,10 +454,170 @@ static void *fuxiStatusBarReport(void *unused) {
     }
     return NULL;
 }
-// Round 15 brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD state when the screen
-// goes off; this panel has no AOD path and after wake it kept sending NitsPhysical 0 and slider 0. Its AOD support is answered NO
-// (CBAODState isAODSupported, CBAODModule aodEnabled). The probe name gives the original answers and how often each was asked.
+// Round 15+ brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD/DisplayOff state when
+// the screen locks and stops sending brightness-nits after wake. Besides answering NO for AOD support, hook BrightnessSystemInternal
+// / BLControl property writes in backboardd to forward slider positions (fuxi-slider) and display power transitions
+// (fuxi-display-power) directly to AppleARMBacklight (FuxiBacklight) via IOKit so brightness stays responsive after lock/wake.
 static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
+static int fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns;
+static double fuxiLastBrightness = 0.5;
+static BOOL fuxiHasBrightness = NO;
+static BOOL fuxiDisplayOn = YES;
+static unsigned fuxiBlService;
+static int (*fuxiSetCFProp)(unsigned, void *, void *);
+static void fuxiEnsureBacklightService(void) {
+    if (fuxiBlService && fuxiSetCFProp) return;
+    static void *iokit = NULL;
+    if (!iokit) iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (!iokit) return;
+    if (!fuxiSetCFProp) fuxiSetCFProp = (int (*)(unsigned, void *, void *))dlsym(iokit, "IORegistryEntrySetCFProperty");
+    auto matching = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+    auto getService = (unsigned (*)(unsigned, void *))dlsym(iokit, "IOServiceGetMatchingService");
+    if (!fuxiSetCFProp || !matching || !getService) return;
+    unsigned svc = getService(0, matching("AppleARMBacklight"));
+    if (svc) fuxiBlService = svc;
+}
+static void fuxiSendBacklightU32(NSString *key, uint32_t value) {
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    NSNumber *num = [NSNumber numberWithUnsignedInt:value];
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)key, (__bridge void *)num);
+}
+static void fuxiSendBacklightDiag(NSString *msg) {
+    static int sent = 0;
+    if (!msg || __atomic_fetch_add(&sent, 1, __ATOMIC_RELAXED) >= 72) return;
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)@"fuxi-bl-diag", (__bridge void *)msg);
+}
+static BOOL fuxiIsBrightnessKey(id keyObj) {
+    if (![keyObj isKindOfClass:[NSString class]]) return NO;
+    NSString *key = (NSString *)keyObj;
+    return [key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+           [key isEqualToString:@"DisplayBrightnessTarget"] || [key isEqualToString:@"DisplayBrightnessSliderPosition"] ||
+           [key isEqualToString:@"Brightness"] || [key isEqualToString:@"DisplayBrightnessAuto"] ||
+           [key isEqualToString:@"DisplayNitsKey"] || [key isEqualToString:@"DisplayBrightnessNits"];
+}
+static NSString *fuxiDescribeVal(id val) {
+    if (!val) return @"nil";
+    if ([val isKindOfClass:[NSNumber class]]) return [NSString stringWithFormat:@"num(%.3f)", [(NSNumber *)val doubleValue]];
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        NSMutableString *s = [NSMutableString stringWithString:@"dict{"];
+        int n = 0;
+        for (id k in d) {
+            if (n++ >= 5) { [s appendString:@".."]; break; }
+            if (n > 1) [s appendString:@","];
+            id v = d[k];
+            if ([v isKindOfClass:[NSNumber class]]) [s appendFormat:@"%@=%.3f", k, [(NSNumber *)v doubleValue]];
+            else [s appendFormat:@"%@=%s", k, object_getClassName(v)];
+        }
+        [s appendString:@"}"];
+        return s;
+    }
+    return [NSString stringWithFormat:@"%s", object_getClassName(val)];
+}
+static id fuxiPatchBrightnessResult(id keyObj, id result, const char *tag) {
+    if (!fuxiIsBrightnessKey(keyObj)) return result;
+    if (fuxiBlOffs > 0) {
+        static int postLogs = 0;
+        if (__atomic_fetch_add(&postLogs, 1, __ATOMIC_RELAXED) < 8)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"%s %@=%@ on=%d last=%.3f", tag, keyObj, fuxiDescribeVal(result), (int)fuxiDisplayOn, fuxiLastBrightness]);
+    }
+    // Always preserve the user's slider position even when DisplayBrightnessFactor drops to 0 during display sleep:
+    // hardware OLED blanking goes directly through fuxi-display-power, while letting CBDisplayModuleiOS broadcast
+    // Brightness=0.000 at lock leaves Control Center's slider stuck at minimum upon every wake.
+    if (!fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !result)
+        return result;
+    const double nits = 2.0 + 498.0 * fuxiLastBrightness * fuxiLastBrightness * fuxiLastBrightness;
+    if ([result isKindOfClass:[NSNumber class]]) {
+        if ([(NSNumber *)result doubleValue] < 0.001) {
+            ++fuxiBlCopyFixes;
+            NSString *k = (NSString *)keyObj;
+            if ([k containsString:@"Nits"]) return [NSNumber numberWithDouble:nits];
+            return [NSNumber numberWithDouble:fuxiLastBrightness];
+        }
+    } else if ([result isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)result;
+        NSArray *fracKeys = @[@"Brightness", @"DisplayBrightness", @"DisplayBrightnessSliderPosition", @"BrightnessLevel"];
+        NSArray *nitsKeys = @[@"NitsPhysical", @"Nits", @"DisplayBrightnessNits"];
+        BOOL changed = NO;
+        NSMutableDictionary *patched = nil;
+        for (NSString *fk in fracKeys) {
+            id v = dict[fk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[fk] = [NSNumber numberWithDouble:fuxiLastBrightness];
+                changed = YES;
+            }
+        }
+        for (NSString *nk in nitsKeys) {
+            id v = dict[nk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[nk] = [NSNumber numberWithDouble:nits];
+                changed = YES;
+            }
+        }
+        if (changed) {
+            ++fuxiBlCopyFixes;
+            return patched;
+        }
+    }
+    return result;
+}
+static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
+    if (![keyObj isKindOfClass:[NSString class]]) return;
+    NSString *key = (NSString *)keyObj;
+    if ([key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+        [key isEqualToString:@"DisplayBrightnessTarget"]) {
+        double level = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            level = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"];
+            if ([b isKindOfClass:[NSNumber class]]) level = [(NSNumber *)b doubleValue];
+        }
+        if (level >= 0.0 && level <= 1.0) {
+            fuxiLastBrightness = level;
+            fuxiHasBrightness = YES;
+            uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
+            if (scaled > 65535u) scaled = 65535u;
+            ++fuxiBlSliders;
+            fuxiSendBacklightU32(@"fuxi-slider", scaled);
+        }
+    } else if ([key isEqualToString:@"DisplayBrightnessFactor"] || [key isEqualToString:@"DisplayBrightnessFactorWithFade"]) {
+        double factor = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            factor = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id f = dict[@"DisplayBrightnessFactor"] ?: dict[@"Factor"];
+            if ([f isKindOfClass:[NSNumber class]]) factor = [(NSNumber *)f doubleValue];
+        }
+        if (factor >= 0.0) {
+            const BOOL on = factor > 0.001;
+            fuxiDisplayOn = on;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            const long long val = [(NSNumber *)propObj longLongValue];
+            const BOOL on = val != 0;
+            fuxiDisplayOn = on;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%lld", key, val]);
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    } else if ([key hasPrefix:@"Display"] || [key hasPrefix:@"Brightness"] || [key hasPrefix:@"AOD"]) {
+        static int miscLogs = 0;
+        if (__atomic_fetch_add(&miscLogs, 1, __ATOMIC_RELAXED) < 12)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
+    }
+}
 static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, int *was) {
     Class c = objc_getClass(cls);
     SEL sel = sel_registerName(name);
@@ -470,42 +631,153 @@ static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, in
     }));
     ++fuxiAodHooks;
 }
-// Round 17 probe: which brightness properties backboardd sets (display factor, backlight and power keys), the last 6 with values.
-static char fuxiCbKeys[6][56];
-static int fuxiCbCount;
-static void fuxiNoteCb(id key, id value) {
-    if (![key isKindOfClass:[NSString class]]) return;
-    NSString *k = (NSString *)key;
-    if (![k localizedCaseInsensitiveContainsString:@"factor"] && ![k localizedCaseInsensitiveContainsString:@"backlight"] &&
-        ![k localizedCaseInsensitiveContainsString:@"power"] && ![k localizedCaseInsensitiveContainsString:@"displayon"] &&
-        ![k localizedCaseInsensitiveContainsString:@"aod"]) return;
-    NSString *v = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@""];
-    snprintf(fuxiCbKeys[fuxiCbCount % 6], sizeof fuxiCbKeys[0], "%.30s=%.20s", k.UTF8String, v.UTF8String);
-    ++fuxiCbCount;
-}
-static void fuxiHookSetProperty(const char *cls) {
-    Class c = objc_getClass(cls);
-    SEL sel = sel_registerName("setProperty:forKey:");
-    Method m = c ? class_getInstanceMethod(c, sel) : NULL;
-    if (!m) return;
-    unsigned count = 0; BOOL own = NO;
-    Method *list = class_copyMethodList(c, &count);
-    for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    if (!list) return;
+    NSMutableString *found = [NSMutableString stringWithFormat:@"%s:", clsName];
+    int shown = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        Method m = list[i];
+        SEL sel = method_getName(m);
+        const char *name = sel_getName(sel);
+        if (!name) continue;
+        const BOOL interesting = strstr(name, "notify") || strstr(name, "Notify") || strstr(name, "Notification") ||
+                                 strstr(name, "copyProp") || strstr(name, "Factor") || strstr(name, "DisplayMode");
+        if (interesting && shown++ < 10) [found appendFormat:@" %s", name];
+        const BOOL isNotif = !strncmp(name, "notifyClientsForProperty", 24) ||
+                             !strncmp(name, "sendNotification", 16) ||
+                             !strncmp(name, "notifyPropertyChanged", 21);
+        if (!isNotif) continue;
+        const unsigned int nargs = method_getNumberOfArguments(m);
+        if (nargs != 4 && nargs != 5) continue;
+        char rtype[16] = "", a2[16] = "", a3[16] = "", a4[16] = "";
+        method_getReturnType(m, rtype, sizeof rtype);
+        method_getArgumentType(m, 2, a2, sizeof a2);
+        method_getArgumentType(m, 3, a3, sizeof a3);
+        if (nargs == 5) method_getArgumentType(m, 4, a4, sizeof a4);
+        if (rtype[0] != 'v' || a2[0] != '@' || a3[0] != '@') continue;
+        if (nargs == 4) {
+            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
+                } else {
+                    orig(self, sel, arg0, arg1);
+                }
+            }));
+        } else {
+            if (a4[0] != '@') continue;
+            __block void (*orig)(id, SEL, id, id, id) = (void (*)(id, SEL, id, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1, id arg2) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif3"), arg2);
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif3"), arg1, arg2);
+                } else {
+                    orig(self, sel, arg0, arg1, arg2);
+                }
+            }));
+        }
+        ++fuxiBlCopyHooks;
+        fuxiSendBacklightDiag([NSString stringWithFormat:@"hooked %s.%s", clsName, name]);
+    }
+    if (shown) fuxiSendBacklightDiag(found);
     free(list);
-    if (!own) return;
-    __block id (*original)(id, SEL, id, id) = (id (*)(id, SEL, id, id))method_getImplementation(m);
-    method_setImplementation(m, imp_implementationWithBlock(^id(id self, id value, id key) {
-        fuxiNoteCb(key, value);
-        return original(self, sel, value, key);
-    }));
-    ++fuxiAodHooks;
+}
+static void fuxiHookBrightnessProps(void) {
+    static BOOL hooked;
+    if (hooked) return;
+    Class bsi = objc_getClass("BrightnessSystemInternal");
+    Class blc = objc_getClass("BLControl");
+    Class cbd = objc_getClass("CBDisplayModuleiOS");
+    if (!bsi && !blc) return;
+    if (bsi) {
+        SEL s3 = sel_registerName("setProperty:forKey:client:");
+        Method m3 = class_getInstanceMethod(bsi, s3);
+        if (m3 && method_getNumberOfArguments(m3) == 5) {
+            __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(m3);
+            method_setImplementation(m3, imp_implementationWithBlock(^BOOL(id self, id prop, id key, id client) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s3, prop, key, client);
+            }));
+            ++fuxiBlPropHooks;
+        }
+        SEL s2 = sel_registerName("setProperty:forKey:");
+        Method m2 = class_getInstanceMethod(bsi, s2);
+        if (m2 && method_getNumberOfArguments(m2) == 4) {
+            __block BOOL (*orig)(id, SEL, id, id) = (BOOL (*)(id, SEL, id, id))method_getImplementation(m2);
+            method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id self, id prop, id key) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s2, prop, key);
+            }));
+            ++fuxiBlPropHooks;
+        }
+        SEL c3 = sel_registerName("copyPropertyForKey:client:");
+        Method mc3 = class_getInstanceMethod(bsi, c3);
+        if (mc3 && method_getNumberOfArguments(mc3) == 4) {
+            __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mc3);
+            method_setImplementation(mc3, imp_implementationWithBlock(^void *(id self, id key, id client) {
+                id obj = (__bridge_transfer id)orig(self, c3, key, client);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        SEL c2 = sel_registerName("copyPropertyForKey:");
+        Method mc2 = class_getInstanceMethod(bsi, c2);
+        if (mc2 && method_getNumberOfArguments(mc2) == 3) {
+            __block void *(*orig)(id, SEL, id) = (void *(*)(id, SEL, id))method_getImplementation(mc2);
+            method_setImplementation(mc2, imp_implementationWithBlock(^void *(id self, id key) {
+                id obj = (__bridge_transfer id)orig(self, c2, key);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        fuxiHookNotifyMethods(bsi, "BSI");
+    }
+    if (blc) {
+        if (!fuxiBlPropHooks) {
+            SEL sb = sel_registerName("setPropertyWithKey:property:client:");
+            Method mb = class_getInstanceMethod(blc, sb);
+            if (mb && method_getNumberOfArguments(mb) == 5) {
+                __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(mb);
+                method_setImplementation(mb, imp_implementationWithBlock(^BOOL(id self, id key, id prop, id client) {
+                    fuxiObserveBrightnessProp(key, prop);
+                    return orig(self, sb, key, prop, client);
+                }));
+                ++fuxiBlPropHooks;
+            }
+        }
+        SEL cb = sel_registerName("copyPropertyWithKey:client:");
+        Method mcb = class_getInstanceMethod(blc, cb);
+        if (mcb && method_getNumberOfArguments(mcb) == 4) {
+            __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mcb);
+            method_setImplementation(mcb, imp_implementationWithBlock(^void *(id self, id key, id client) {
+                id obj = (__bridge_transfer id)orig(self, cb, key, client);
+                id patched = fuxiPatchBrightnessResult(key, obj, "blc-copy");
+                return (__bridge_retained void *)patched;
+            }));
+            ++fuxiBlCopyHooks;
+        }
+        fuxiHookNotifyMethods(blc, "BLC");
+    }
+    if (cbd) fuxiHookNotifyMethods(cbd, "CBD");
+    Class cbdisp = objc_getClass("CBDisplayModule");
+    if (cbdisp) fuxiHookNotifyMethods(cbdisp, "CBDisp");
+    Class cbm = objc_getClass("CBModule");
+    if (cbm) fuxiHookNotifyMethods(cbm, "CBM");
+    if (fuxiBlPropHooks) hooked = YES;
 }
 static void fuxiHookAod(void) {
+    fuxiHookBrightnessProps();
     static BOOL done;
     if (done || !objc_getClass("CBAODState")) return;
     done = YES;
-    fuxiHookSetProperty("BrightnessSystem");
-    fuxiHookSetProperty("CBDisplayContaineriOS");
     fuxiHookBoolGetter("CBAODState", "isAODSupported", &fuxiAodAsked, &fuxiAodWas);
     fuxiHookBoolGetter("CBAODModule", "aodEnabled", &fuxiAodEnAsked, &fuxiAodEnWas);
 }
@@ -513,18 +785,15 @@ static void *fuxiAodReport(void *unused) {
     (void)unused;
     for (;;) {
         char name[64];
-        static unsigned turn;
-        const int n = fuxiCbCount < 6 ? fuxiCbCount : 6;
-        if (n) snprintf(name, sizeof name, "fx cb%d %s", fuxiCbCount, fuxiCbKeys[(fuxiCbCount - 1 - (int)(turn++ % (unsigned)n) + 600) % 6]);
-        else snprintf(name, sizeof name, "fx aod h%d s%d/%d", fuxiAodHooks, fuxiAodWas, fuxiAodAsked);
+        snprintf(name, sizeof name, "fx bl h%d/%d/%d sl%d f%d p%d/%d",
+                 fuxiAodHooks, fuxiBlPropHooks, fuxiBlCopyHooks, fuxiBlSliders, fuxiBlCopyFixes, fuxiBlOffs, fuxiBlOns);
         pthread_setname_np(name);
-        sleep(2);
+        sleep(5);
     }
     return NULL;
 }
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
-    // Round 18: the backboardd hooks (AOD getters, brightness setProperty:forKey:) made backboardd crash at boot (round 17); off.
-    if (0 && !strcmp(getprogname(), "backboardd")) {
+    if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookAod(); });
@@ -544,6 +813,35 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     return source
 
 
+def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, work):
+    if dest.is_file():
+        return dest
+    sys.path.insert(0, str(unixnu / 'scripts'))
+    from unixnu.cli import parser as cli_parser
+    from unixnu.config import Context
+    from unixnu.ipsw import Ipsw
+
+    cli = cli_parser().parse_args(['build', 'kernel', '--os', os_profile, '-D', str(device)])
+    ctx = Context(cli)
+    os_dmg = Ipsw(ctx).disk_image('OS')
+    aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
+    if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+        aea.unlink()
+    try:
+        mount_work = work / 'os-launchd-mount'
+        mount_work.mkdir(parents=True, exist_ok=True)
+        with mod.os_mount(os_dmg, mount_work) as mount:
+            src = mount / 'System/Library/xpc/launchd.plist'
+            if not src.is_file():
+                raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+    finally:
+        if not keep_dmg and os_dmg.is_file():
+            os_dmg.unlink()
+    return dest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, required=True, help='Path to the UniXNU checkout')
@@ -551,8 +849,13 @@ def main():
     parser.add_argument('--output-addon', type=Path, required=True, help='Output NGPUADD2 gpuaddon.bin path')
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
+    parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
+    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for launchd.plist extraction when --wifi is set')
+    parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
+    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting launchd.plist')
     args = parser.parse_args()
 
+    device = Path(__file__).resolve().parents[1]
     unixnu = args.unixnu.expanduser().resolve()
     apple_trust = args.apple_trust.expanduser().resolve()
     out_addon = args.output_addon.expanduser().resolve()
@@ -612,6 +915,8 @@ def main():
     finally:
         for path, original in restores:
             path.write_text(original)
+    wifi_report = None
+    wifi_cache_report = None
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'
@@ -621,6 +926,40 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
+        if args.wifi:
+            wifi_dir = work / 'wifi'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-wifi-userspace.py'),
+                 str(wifi_dir), args.target, '--unixnu', str(unixnu)],
+                cwd=device,
+                check=True,
+            )
+            wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            extra = []
+            if wifi_report.get('firmware_prefix'):
+                extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
+            if args.target != 'macos27':
+                plist_path = (args.os_launchd_plist.expanduser().resolve()
+                              if args.os_launchd_plist else (work / 'os-launchd.plist'))
+                ensure_os_launchd_plist(unixnu, device, args.os, plist_path, args.keep_dmg, mod, work)
+                wifi_cache_report = mod.merge_launchd_cache(
+                    plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
+                )
+                wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
+                extra += ['xpc', str(wifi_dir / 'xpc')]
+            combined_addon = work / 'gpuaddon-wifi.bin'
+            bin_prefix = 'bin' if args.target == 'macos27' else 'wifi-bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(combined_addon),
+                 bin_prefix, str(wifi_dir / 'bin'),
+                 'etc/wifi', str(wifi_dir / 'etc/wifi'),
+                 wifi_report.get('daemons_prefix', 'daemons'), str(wifi_dir / 'daemons'),
+                 *extra],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = combined_addon
         hashes = mod.addon_hashes(candidate_addon, work / 'addon')
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
@@ -641,8 +980,12 @@ def main():
         'owner_trust': str(out_trust),
         'cdhashes': hashes,
     }
+    if wifi_report is not None:
+        report['wifi'] = wifi_report
+    if wifi_cache_report is not None:
+        report['wifi_launchd_cache'] = wifi_cache_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

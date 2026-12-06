@@ -1,22 +1,10 @@
 #!/usr/bin/env python3
 """Compile the WiFi module (Ath12kWifi) to kernel objects for the board build. Usage: build-ath12k-wifi.py <module dir> <output dir>
 Prints one line "OBJ <path>" per object. The module fetches its pinned public sources with tools/fetch-sources.sh and lays out its generated include trees with tools/prepare.sh first."""
-import hashlib, json, os, shlex, shutil, subprocess, sys
+import hashlib, json, shlex, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-# kernel_target.py is a UniXNU script, not a device one: this file lives in the device
-# repository's scripts/, so the sibling insert alone does not find it. Look in the
-# UniXNU checkout (UNIXNU_TREE when the caller sets it, else the usual ../UniXNU next to
-# this repository) and keep the sibling directory as the last resort.
-_here = Path(__file__).resolve().parent
-for _candidate in (os.environ.get('UNIXNU_TREE'),
-                   _here.parent.parent / 'UniXNU',
-                   _here.parent / 'UniXNU'):
-    if _candidate and (Path(_candidate) / 'scripts/kernel_target.py').is_file():
-        sys.path.insert(0, str(Path(_candidate) / 'scripts'))
-        break
-sys.path.insert(0, str(_here))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_target import TRIPLE
 
 module = Path(sys.argv[1]).resolve()

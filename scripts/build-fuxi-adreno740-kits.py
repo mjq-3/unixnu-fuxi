@@ -14,10 +14,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import TRIPLE
 
 # Xiaomi 13 (fuxi) production Xiaomi SecureBoot-signed ZAP ELF
-# (from /odm/firmware/a740_zap.mbn; supplied out-of-band via FUXI_A740_ZAP_MBN).
-# NOTE: /vendor/firmware/a740_zap.{mdt,b00,b01,b02} on Android 17 fuxi builds carries the
-# Qualcomm SecTools TEST root ("General Use Test Key (for testing only)", sha256 2015e9bb...)
-# and makes TrustZone PAS init_image fail, so pull the prebuilt /odm/firmware/a740_zap.mbn.
+# (from modem / /vendor/firmware_mnt/image/a740_zap.mdt + .b00/.b01/.b02; supplied out-of-band via FUXI_A740_ZAP_MBN).
 FUXI_ZAP_BYTES = 12088
 FUXI_ZAP_SHA256 = 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282'
 
