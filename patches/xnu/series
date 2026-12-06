@@ -1,4 +1,4 @@
-# Board patch paths, one per line in application order.
+﻿# Board patch paths, one per line in application order.
 armcpu-platform-sleep-hook.patch
 prelinked-corecrypto-start.patch
 fuxi-source-storage.patch
@@ -20,4 +20,6 @@ fuxi-dataprotect-create.patch
 fuxi-wifi-launchd-cache.patch
 fuxi-wifi-association-event.patch
 fuxi-audio-hal-mount.patch
+fuxi-bluetooth-runtime.patch
+fuxi-vt-kobj-grant.patch
 fuxi-pref-peer-trace.patch

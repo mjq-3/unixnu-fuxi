@@ -134,8 +134,7 @@ kernel_args = [
   "use_contiguous_hint=0",
   "kt_fixed_zones=120",
   "-no_slto_panic",
-  "sched_preemption_disable_debug_mode=0",
-  "interrupt-masked-debug-mode=0",
+    "interrupt-masked-debug-mode=0",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
@@ -183,6 +182,7 @@ kernel_args = [
   "buttons=1",
   "backlight=1",
   "wifi=5",
+    "bluetooth=1",
   "touch-hid=1",
   "thermal=1",
   # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
