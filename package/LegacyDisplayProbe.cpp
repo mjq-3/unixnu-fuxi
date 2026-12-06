@@ -41,7 +41,6 @@ extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void fuxi_backlight_display_power(bool on);
 extern "C" void fuxi_cpufreq_display_power(bool on);
-extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
@@ -228,7 +227,6 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
         if (status == kIOReturnSuccess) {
             fuxi_backlight_display_power(ordinal != 0);
             fuxi_cpufreq_display_power(ordinal != 0);
-            fuxi_gpu_display_power(ordinal != 0);
         }
     }
 }
@@ -663,16 +661,16 @@ static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
     unsigned interval = 10;
-    const bool customInterval = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
+    PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
     if (!interval) thread_terminate(current_thread());
     if (interval < 5) interval = 5;
     if (interval > 60) interval = 60;
     IOSleep(35000);
     unsigned sec = 35;
     bool quietReported = false;
-    // Sample every 10 s during initial boot bring-up (first 6 rounds), then relax to 30 s in steady state.
+    // Keep sampling for the whole run (every 5 s after the first 30 rounds).
     for (unsigned round = 0; ; ++round) {
-        if (!customInterval && round == 6) interval = 30;
+        if (round == 30) interval = 5;
         fuxiLogIokitBusy(sec, quietReported);
         fuxi_stall_diag_tick(sec);
         // fuxi probe: WiFi bring-up state (WifiProbe.cpp stats/endpoint/MHI words, layouts documented there).
@@ -797,19 +795,6 @@ void native_legacy_display_late_probe(void) {
                     const char type[] = "display-subsystem";
                     OSData *data = OSData::withBytes(type, sizeof(type));
                     if (displayTreeParent && data && nub->setProperty("device_type", data)) {
-                        // Xiaomi 13 (fuxi) 6.36" panel active width is 66.28 mm (1080x2400 -> 414 ppi,
-                        // 1125x2496 canvas -> 431 ppi). NativeLegacyDisplay::getDotPitch() reads 4-byte
-                        // LE "dot-pitch" from its provider nub so IOMFB, MobileGestalt main-screen-pitch,
-                        // and UIScreen._nativePointsPerMillimeter (UIKeyboardDockView globe placement) match hardware.
-                        unsigned canvasW = 1125;
-                        PE_parse_boot_argn("fuxi-canvas", &canvasW, sizeof(canvasW));
-                        if (canvasW != 1080 && canvasW != 1125 && canvasW != 1170 && canvasW != 1206) canvasW = 1125;
-                        const uint32_t dotPitch = (canvasW * 254u + 331u) / 663u;
-                        if (OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch))) {
-                            nub->setProperty("dot-pitch", pitchData);
-                            pitchData->release();
-                            printf("NativeLegacyDisplay: dot-pitch=%u ppi (canvasW=%u)\n", dotPitch, canvasW);
-                        }
                         nub->setName("gop-display", gIODTPlane);
                         dtAttached = nub->attachToParent(displayTreeParent, gIODTPlane);
                     }
