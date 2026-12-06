@@ -333,6 +333,31 @@ def main():
     wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                  text=True).splitlines() if line.startswith('OBJ ')]
 
+    # Audio DSP and battery (docs/zh/porting/power sections 2 and 4; UniXNU-sheng sources, fuxi's 0x6080000 ADSP carveout as on iOS 17):
+    # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
+    adsp_inc = ['-I', pkg, '-Wno-error', '-w']
+    adsp_objects = []
+    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe'):
+        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=True)
+        adsp_objects.append(OUT / (stem + '.o'))
+    compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', OUT / 'ShengBattery.o', OUT / 'ShengBattery.late.o'])
+    adsp_objects.append(OUT / 'ShengBattery.late.o')
+    # audio (iOS 17 fuxi port: CS35L41 amplifiers): the audio service registers late, as ShengBattery
+    compile_from_record(cxx_rec, pkg / 'ShengAudioService.cpp', OUT / 'ShengAudioService.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
+    adsp_objects.append(OUT / 'ShengAudioService.late.o')
+    for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth', 'FuxiUcsiStubs',
+                 'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
+        compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
+        adsp_objects.append(OUT / (stem + '.o'))
+    # the firmware reader goes through the VFS: BSD flags
+    bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+    compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
+    adsp_objects.append(OUT / 'AdspFirmware.o')
+
     c_objects = []
     for src in (
         fts_refer / 'FtsProtocol.c',
@@ -358,6 +383,7 @@ def main():
         OUT / 'FuxiBacklightProbe.o',
         *c_objects,
         *wifi_objects,
+        *adsp_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
