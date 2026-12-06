@@ -167,11 +167,14 @@ kernel_args = [
   "backlight=1",
   "wifi=5",
   "touch-hid=1",
-  "thermal=1",
+  # thermal=1 dropped: ThermalProbe sets mode 1 when the argument is absent and cpufreq-boost=1 is
+  # present (ThermalProbe.cpp hasThermal), so the TSENS monitor still runs. Dropping it keeps the
+  # command line at 993 bytes now that appsync=1 was added (limit 1000).
   # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
   "cpufreq-boost-max-c=75",
+  "appsync=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
@@ -189,6 +192,32 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 [payload.android]
 title = "Android"
 efi_fv_guid = "801a189c-e4a4-4195-85c2-64c5450a15ee"
+
+#
+# Runtime assembly (UniXNU/docs/concepts/security.md "User application installation").
+#
+# Selecting this table moves payload assembly from scripts/unixnu/payload.py to
+# scripts/unixnu/runtime.py, which asks build-boot-runtime.py to mount the OS image and stage
+# the AppSync userland into the GPU addon:
+#   - /usr/libexec/unixnu-appinst        (MobileInstallation client)
+#   - /usr/lib/libunixnu-ldid.dylib      (ad-hoc re-signer loaded inside installd)
+#   - the InstalledContentLibrary / FrontBoardServices hooks
+# Their CodeDirectory hashes join the owner trust bundle, which build-boot-runtime.py
+# regenerates from the merged addon (addon_hashes + trust-append-module.py).
+#
+# With appsync enabled, user applications install at runtime and are NOT build inputs:
+#   /usr/libexec/unixnu-appinst /path/on/device/Example.ipa
+# "New applications and updates do not require rebuilding the boot image."
+#
+# appsync=1 in kernel_args switches the kernel side on (ubc_cs_blob_add registers validated
+# user CodeDirectory hashes in the engineering trust cache, bounded to 65536 per boot).
+#
+[payload.runtime]
+tool = "scripts/build-boot-runtime.py"
+target = "ios27"
+build = "24A446"
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+appsync = true
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.

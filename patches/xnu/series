@@ -21,3 +21,5 @@ fuxi-wifi-launchd-cache.patch
 fuxi-wifi-association-event.patch
 fuxi-audio-hal-mount.patch
 fuxi-pref-peer-trace.patch
+sheng-appsync-runtime.patch
+sheng-appsync-user-trust.patch
