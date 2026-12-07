@@ -50,7 +50,7 @@ constexpr uint32_t kIntStatusBits = 0x55115501u;
 // Xiaomi 13 Samsung E6 OLED (m3-38-0c-0a) DCS 0x51 is 12-bit linear DBV: 0x002 is minimum lit, 0x7ff normal max, 0xfff HBM peak.
 // Cap normal slider at 0xbff (3071) with a perceptual cubic (t^3) curve so low slider adjustments are fine-grained without a steep
 // jump near the bottom while max remains bright.
-constexpr uint32_t kMinLevel = 2, kMaxLevel = 0xbff, kStepMs = 16;
+constexpr uint32_t kMinLevel = 2, kMaxLevel = 0xbff, kStepMs = 8;
 // The range CoreBrightness works in (sheng's values: the panel's luminance is not measured, these set the slider's scale).
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
 
@@ -135,12 +135,89 @@ int sendLevel(uint32_t level) {
     lastSent = level;
     return 0;
 }
+
+int dsiSendRetry(uint32_t w0, uint32_t w1, unsigned count) {
+    int rc = 0;
+    for (unsigned tries = 0; tries < 200; ++tries) {
+        rc = dsiSend(w0, w1, count);
+        if (rc != 2 && rc != 3) return rc;
+        IOSleep(1);
+    }
+    return rc;
+}
+
+int applyPanelHz(bool measure) {
+    unsigned targetHz = 120;
+    PE_parse_boot_argn("fuxi-panel-hz", &targetHz, sizeof(targetHz));
+    if (targetHz != 60 && targetHz != 90 && targetHz != 120) return 0;
+    if (!gDsi || !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) return -1;
+
+    IOMemoryMap *mdpMap = nullptr;
+    volatile uint32_t *mdp = nullptr;
+    constexpr uint32_t kI1 = 0x35000;
+    if (measure) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(0xae01000ull, 0x8f000ull);
+        mdpMap = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (mem) mem->release();
+        if (mdpMap) mdp = reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+    }
+    if (mdp) {
+        const uint32_t f0 = mdp[(kI1 + 0xac) / 4], te0 = mdp[(kI1 + 0x298) / 4] >> 16;
+        const uint64_t t0 = mach_absolute_time();
+        IOSleep(1000);
+        const uint32_t f1 = mdp[(kI1 + 0xac) / 4], te1 = mdp[(kI1 + 0x298) / 4] >> 16;
+        uint64_t ns0 = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns0);
+        printf("[fuxi-dpu-hz] before f=%u..%u df=%u te=%u..%u dte=%u dt=%uus\n",
+               f0, f1, f1 - f0, te0, te1, (te1 - te0) & 0xffffu, (unsigned)(ns0 / 1000));
+    }
+
+    const uint32_t v60 = targetHz == 120 ? 0x00u : 0x08u;
+    const uint32_t vbd = targetHz == 90 ? 0x01u : 0x04u;
+    const uint32_t vf2 = targetHz == 90 ? 0x88u : 0x70u;
+    struct Pkt {uint32_t hdr, pay; unsigned w;};
+    const Pkt seq[8] = {
+        {0xc0390003u, 0xff5a5af0u, 2},
+        {0x80150060u | (v60 << 8), 0u, 1},
+        {0xc0390004u, 0xbd3000b0u, 2},
+        {0x801500bdu | (vbd << 8), 0u, 1},
+        {0xc0390004u, 0xf21600b0u, 2},
+        {0xc0390003u, 0xff0001f2u | (vf2 << 16), 2},
+        {0x80150ff7u, 0u, 1},
+        {0xc0390003u, 0xffa5a5f0u, 2},
+    };
+    int rc = 0;
+    unsigned step = 0;
+    for (; step < 8; ++step) {
+        rc = dsiSendRetry(seq[step].hdr, seq[step].pay, seq[step].w);
+        if (rc) break;
+    }
+
+    if (mdp) {
+        IOSleep(200);
+        const uint32_t f2 = mdp[(kI1 + 0xac) / 4], te2 = mdp[(kI1 + 0x298) / 4] >> 16;
+        const uint64_t t1 = mach_absolute_time();
+        IOSleep(1000);
+        const uint32_t f3 = mdp[(kI1 + 0xac) / 4], te3 = mdp[(kI1 + 0x298) / 4] >> 16;
+        uint64_t ns1 = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t1, &ns1);
+        printf("[fuxi-dpu-hz] after target=%u step=%u rc=%d f=%u..%u df=%u te=%u..%u dte=%u dt=%uus\n",
+               targetHz, step, rc, f2, f3, f3 - f2, te2, te3, (te3 - te2) & 0xffffu, (unsigned)(ns1 / 1000));
+    } else {
+        printf("[fuxi-dpu-hz] wake target=%u step=%u rc=%d\n", targetHz, step, rc);
+    }
+    if (mdpMap) mdpMap->release();
+    return rc;
+}
 }  // namespace
 
 class FuxiBacklight : public IOService {
     OSDeclareDefaultStructors(FuxiBacklight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *hzTimer = nullptr;
+    bool hzMeasured = false;
+    unsigned hzRetries = 0;
+    bool hzReinforce = false;
     unsigned retries = 0;
     uint32_t level = 0, from = 0, to = 0;
     uint64_t start = 0, period = 0;
@@ -192,12 +269,6 @@ class FuxiBacklight : public IOService {
         const uint64_t req = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
         if (req >> 63) self->beginFade((uint32_t)(req >> 16) & 0xffff, (uint32_t)req & 0xffff);
     }
-    static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
-        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
-            fuxi_cpufreq_display_power(false);
-            fuxi_gpu_display_power(false);
-        }
-    }
     void publish(uint32_t value) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
@@ -243,14 +314,29 @@ public:
         __atomic_store_n(&gImpersonating, true, __ATOMIC_RELEASE);
         return true;
     }
+    static void hzFired(OSObject *owner, IOTimerEventSource *) {
+        FuxiBacklight *self = static_cast<FuxiBacklight *>(owner);
+        const bool measure = !self->hzMeasured;
+        const int rc = applyPanelHz(measure);
+        if (rc == 0) {
+            self->hzMeasured = true;
+            self->hzRetries = 0;
+            if (self->hzReinforce) {
+                self->hzReinforce = false;
+                self->hzTimer->setTimeoutMS(500);
+            }
+        } else if (self->hzRetries < 5) {
+            self->hzRetries++;
+            self->hzTimer->setTimeoutMS(250);
+        }
+    }
     bool startBacklight() {
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::requestFired);
         retry = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::retryFired);
-        sleepPower = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::sleepPowerFired);
-        if (!loop || !fade || !request || !retry || !sleepPower || loop->addEventSource(fade) ||
-            loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(sleepPower)) return false;
+        hzTimer = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::hzFired);
+        if (!loop || !fade || !request || !retry || !hzTimer || loop->addEventSource(fade) || loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(hzTimer)) return false;
         // The panel's level cannot be read back here: start from the middle of the normal range (the first request moves it).
         level = to = kMaxLevel / 2;
         uint32_t control = 1;
@@ -271,15 +357,15 @@ public:
         __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
+        hzTimer->setTimeoutMS(15000);
         printf("[fuxi-backlight] published (stage %d, AppleARMBacklight %s)\n", native_backlight_stats[0], impersonated ? "yes" : "no");
         return true;
     }
     void onDisplayPower(bool on) {
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
+        fuxi_cpufreq_display_power(on);
+    fuxi_gpu_display_power(on);
         if (on) {
-            if (sleepPower) sleepPower->cancelTimeout();
-            fuxi_cpufreq_display_power(true);
-            fuxi_gpu_display_power(true);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -289,17 +375,13 @@ public:
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
             if (!wasOn) printf("[fuxi-backlight] display power ON: restoring level 0x%x\n", restore);
+            if (!wasOn && hzTimer) { hzRetries = 0; hzReinforce = true; hzTimer->setTimeoutMS(150); }
         } else {
-            // Do not downclock CPU/L3/GPU immediately on DisplayBrightnessFactor=0: keep full clocks until
-            // SpringBoard finishes entering powerstate 0 (native_legacy_pm_observed), with a 1500 ms fallback
-            // timer so an early wake press never lands in a starved mid-lock window.
-            if (sleepPower) sleepPower->setTimeoutMS(1500);
-            const uint32_t fadeMs = wasOn ? 185u : 0u;
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)fadeMs, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, 1ull << 63, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            if (wasOn) printf("[fuxi-backlight] display power OFF (fade=%ums lastLit=0x%x)\n", fadeMs, __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+            if (wasOn) printf("[fuxi-backlight] display power OFF (lastLit=0x%x)\n", __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
         }
     }
     using IOService::copyProperty;
@@ -358,9 +440,6 @@ public:
             source = " (fuxi-slider)";
             if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDisplayPowered, true, __ATOMIC_RELEASE);
-                if (sleepPower) sleepPower->cancelTimeout();
-                fuxi_cpufreq_display_power(true);
-                fuxi_gpu_display_power(true);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {

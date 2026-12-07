@@ -31,7 +31,10 @@ extern int proc_pid(proc_t);
 extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
-extern uint64_t recount_thread_time_mach(struct thread *thread);
+extern uint64_t recount_thread_time_mach(struct thread *thread);/* fuxi: weak DEFINITION, not a declaration. The armcpu platform driver owns this array when it is linked in;
+ * the static arm64e.kernel link needs a definition here for the builds that omit it. */
+__attribute__((weak)) volatile uint64_t armcpu_sample[8][16];
+
 
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)

@@ -339,7 +339,7 @@ def main():
     # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     adsp_objects = []
-    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe'):
+    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe', 'FuxiHaptics'):
         compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=True)
         adsp_objects.append(OUT / (stem + '.o'))
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
@@ -351,7 +351,7 @@ def main():
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
     adsp_objects.append(OUT / 'ShengAudioService.late.o')
-    for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth', 'FuxiUcsiStubs',
+    for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth',
                  'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
         compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
         adsp_objects.append(OUT / (stem + '.o'))
@@ -387,6 +387,39 @@ def main():
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
     bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c: built by build-sheng-source-storage.py
 
+    # Baseband (Stage 7: proven iOS 17 Kerfand ceb99ca FuxiModem + fuxi_ipa + COACHZ bridge;
+    # dormant unless boot-arg fuxi-modem=1 (survey) or fuxi-modem=15 (bring-up) is set).
+    FUXI_MODEM_CONST_TO_DATA = {
+        'FuxiModemProbe', 'FuxiModemRmtfs', 'FuxiModemTftp', 'ModemGlink', 'modem_qrtr',
+        'fuxi_modem', 'fuxi_ipa', 'FuxiModemFirmware', 'FuxiRpmhCorner', 'FuxiModemStubs', 'coachz_baseband',
+    }
+    def modem_const_to_data(stem, obj):
+        if stem in FUXI_MODEM_CONST_TO_DATA:
+            tmp = Path(str(obj) + '.r.o')
+            run(['xcrun', 'ld', '-r', '-arch', 'arm64e',
+                 '-rename_section', '__DATA', '__const', '__DATA', '__data', str(obj), '-o', str(tmp)])
+            tmp.replace(obj)
+    modem_inc = ['-I', pkg, '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
+    modem_objects = []
+    for src_name in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp', 'coachz_baseband.cpp'):
+        src_p = pkg / src_name
+        dst = OUT / (src_p.stem + '.o')
+        compile_from_record(cxx_rec, src_p, dst, extra=modem_inc, is_cpp=True)
+        modem_const_to_data(src_p.stem, dst)
+        if src_p.stem == 'coachz_baseband':
+            late = OUT / 'coachz_baseband.late.o'
+            run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp', dst, late])
+            dst = late
+        modem_objects.append(dst)
+    for src_name in ('ModemGlink.c', 'modem_qrtr.c', 'fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'FuxiModemStubs.c'):
+        src_p = pkg / src_name
+        dst = OUT / (src_p.stem + '.o')
+        rec = bsd_rec if src_name in ('fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c') else c_rec
+        compile_from_record(rec, src_p, dst, extra=modem_inc, is_cpp=False)
+        modem_const_to_data(src_p.stem, dst)
+        modem_objects.append(dst)
+
     c_objects = []
     for src in (
         fts_refer / 'FtsProtocol.c',
@@ -415,6 +448,7 @@ def main():
         *adsp_objects,
         *video_objects,
         *bt_objects,
+        *modem_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
