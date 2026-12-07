@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """CI Preflight Validator & Auto-Fixer for UniXNU-fuxi.
 
 Catches common build-breaking issues locally or at step 1 of CI in <2 seconds
