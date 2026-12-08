@@ -35,8 +35,25 @@ contents = bundle / 'Contents' if macos else bundle
 with tempfile.TemporaryDirectory() as tmp:
     headers = Path(tmp) / 'CoreAudio'
     headers.mkdir()
-    for name in ('AudioServerPlugIn.h', 'AudioHardwareBase.h', 'AudioHardware.h'):
-        (headers / name).symlink_to(Path(mac) / 'System/Library/Frameworks/CoreAudio.framework/Headers' / name)
+    # The plug-in interface only ships in the macOS SDK. Prefer it when present
+    # (a real Mac, or a host with an extracted macOS SDK), otherwise use the
+    # build-only shim checked into this repository, which declares the same
+    # subset from the published AudioServerPlugIn interface.
+    mac_headers = Path(mac) / 'System/Library/Frameworks/CoreAudio.framework/Headers'
+    shim = ROOT / 'hal/coreaudio-shim/CoreAudio'
+    wanted = ('AudioServerPlugIn.h', 'AudioHardwareBase.h', 'AudioHardware.h')
+    if (mac_headers / 'AudioServerPlugIn.h').is_file():
+        for name in wanted:
+            src_header = mac_headers / name
+            if src_header.is_file():
+                (headers / name).symlink_to(src_header)
+    else:
+        (headers / 'AudioServerPlugIn.h').symlink_to(shim / 'AudioServerPlugIn.h')
+    # CoreAudioTypes.h (AudioStreamBasicDescription, AudioBufferList, ...) comes
+    # from the iOS SDK, which ships it in CoreAudio.framework.
+    ios_types = Path(ios if ios else mac) / 'System/Library/Frameworks/CoreAudio.framework/Headers/CoreAudioTypes.h'
+    if ios_types.is_file():
+        (headers / 'CoreAudioTypes.h').symlink_to(ios_types)
     executable = contents / 'MacOS/ShengAudio' if macos else bundle / 'ShengAudio'
     subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', mac if macos else ios, '-I', tmp, '-I', str(PACKAGE), '-O2', '-g0',
                     '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',

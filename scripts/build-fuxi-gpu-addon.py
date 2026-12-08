@@ -9,11 +9,9 @@ import importlib.util
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-import zlib
 from pathlib import Path
 
 
@@ -237,21 +235,29 @@ static char fuxiChosenProvider[48] = "none";
 static char fuxiLiveProvider[40] = "none";
 static Class (*fuxiOriginalSTUIProvider)(id, SEL);
 static Class (*fuxiOriginalUIKitProvider)(id, SEL);
-static Class fuxiPickProvider(Class chosen, const char *split1080) {
+static Class fuxiPreferredSplitClass(const char *primary, const char *fallback) {
+    Class c = objc_getClass(primary);
+    return c ? c : objc_getClass(fallback);
+}
+static Class fuxiPickProvider(Class chosen, const char *split1125, const char *split1080) {
     const char *name = chosen ? class_getName(chosen) : "";
     const char *tail = strstr(name, "Provider_");
     strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
     if (strstr(name, "DynamicSplit") || strstr(name, "Fallback")) {
-        Class replacement = objc_getClass(split1080);
+        Class replacement = fuxiPreferredSplitClass(split1125, split1080);
         if (replacement) return replacement;
     }
     return chosen;
 }
 static Class fuxiSTUIProvider(id self, SEL command) {
-    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command), "STUIStatusBarVisualProvider_Split1080");
+    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command),
+                            "STUIStatusBarVisualProvider_Split1125",
+                            "STUIStatusBarVisualProvider_Split1080");
 }
 static Class fuxiUIKitProvider(id self, SEL command) {
-    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command), "_UIStatusBarVisualProvider_Split1080");
+    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command),
+                            "_UIStatusBarVisualProvider_Split1125",
+                            "_UIStatusBarVisualProvider_Split1080");
 }
 // Status bars made before this plugin loaded keep the provider they picked: on their next layout, one whose provider is a DynamicSplit
 // or the Fallback is reset once (resetVisualProvider asks _visualProviderClass again, now hooked).
@@ -274,12 +280,19 @@ static void fuxiResetIfNeeded(id self) {
     if ((strstr(name, "DynamicSplit") || strstr(name, "Fallback")) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
         ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
 }
-// Round 16: on this panel the Split1080 regions sit in the rounded corners at the top edge (photo): after each layout the leading
-// region moves right, the trailing one left, both down (points). Only contentView transforms change; frames stay the provider's.
+// Round 16+: on this rounded-corner punch-hole panel, nudge leading/trailing regions inward and slightly down so time and
+// battery/Wi-Fi clear the corner radius without crowding the center punch-hole (gentler on 375pt Split1125 canvas).
 static int fuxiNudged;
 static void fuxiNudgeRegions(id bar) {
     SEL regionsSel = sel_registerName("regions");
     if (![bar respondsToSelector:regionsSel]) return;
+    double barW = 0;
+    if ([bar respondsToSelector:@selector(bounds)]) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(bar, @selector(bounds));
+        barW = b.size.width;
+    }
+    const double magX = (barW >= 370.0) ? 12.0 : 18.0;
+    const double magY = (barW >= 370.0) ? 6.0 : 7.0;
     id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
     NSArray *list = [regions isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)regions allValues] :
                     [regions isKindOfClass:[NSArray class]] ? (NSArray *)regions : nil;
@@ -289,14 +302,14 @@ static void fuxiNudgeRegions(id bar) {
         if (![ident isKindOfClass:[NSString class]]) continue;
         NSString *name = [(NSString *)ident lowercaseString];
         double dx = 0;
-        if ([name containsString:@"leading"]) dx = 18;
-        else if ([name containsString:@"trailing"]) dx = -18;
+        if ([name containsString:@"leading"]) dx = magX;
+        else if ([name containsString:@"trailing"]) dx = -magX;
         else continue;
         id view = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("contentView"));
         Class viewClass = objc_getClass("UIView");
         SEL setTransform = sel_registerName("setTransform:");
         if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
-        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, 7};
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, magY};
         ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
         ++fuxiNudged;
     }
@@ -312,10 +325,10 @@ static void fuxiUIKitLayout(id self, SEL command) {
     fuxiNudgeRegions(self);
 }
 // The provider class is picked in two steps: the status bar's _visualProviderClass gives a family (iOS, Phone, Split, DynamicSplit),
-// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen; for this 1080x2400 screen that is
-// the Fallback (only the battery). Each family's class method is wrapped: a Fallback answer becomes the family's Split1080.
+// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen. Each family's class method is
+// wrapped: a Fallback or DynamicSplit answer becomes Split1125 (preferred for 375pt canvas) or Split1080.
 static int fuxiSubclassHooks;
-static void fuxiHookSubclassPicker(const char *family, const char *split1080) {
+static void fuxiHookSubclassPicker(const char *family, const char *split1125, const char *split1080) {
     Class meta = objc_getMetaClass(family);
     SEL picker = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
     Method m = meta ? class_getInstanceMethod(meta, picker) : NULL;
@@ -328,27 +341,26 @@ static void fuxiHookSubclassPicker(const char *family, const char *split1080) {
     if (!own) return;
     typedef Class (*Picker)(id, SEL, id, id);
     __block Picker original = (Picker)method_getImplementation(m);
-    const char *target = split1080;
+    const char *primary = split1125;
+    const char *fallback = split1080;
     IMP wrapped = imp_implementationWithBlock(^Class(id cls, id screen, id info) {
         Class chosen = original(cls, picker, screen, info);
         const char *name = chosen ? class_getName(chosen) : "";
         const char *tail = strstr(name, "Provider_");
         strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
         if (strstr(name, "Fallback") || strstr(name, "DynamicSplit")) {
-            Class replacement = objc_getClass(target);
+            Class replacement = fuxiPreferredSplitClass(primary, fallback);
             if (replacement) return replacement;
         }
         return chosen;
     });
     if (method_setImplementation(m, wrapped)) ++fuxiSubclassHooks;
 }
-// Round 13: the picker hooks did not change what shows (the probe kept the name before replacement, so it could not tell).
-// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1080 instance (both are
-// initialized by -initWithStatusBar:). fuxiAllocSwaps counts the swaps; fuxiLiveProvider is the class a laid-out status bar holds.
+// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1125/Split1080 instance.
 static int fuxiAllocSwaps;
-static void fuxiHookFallbackAlloc(const char *fallback, const char *split1080) {
+static void fuxiHookFallbackAlloc(const char *fallback, const char *split1125, const char *split1080) {
     Class meta = objc_getMetaClass(fallback);
-    Class target = objc_getClass(split1080);
+    Class target = fuxiPreferredSplitClass(split1125, split1080);
     if (!meta || !target) return;
     SEL sel = sel_registerName("allocWithZone:");
     IMP swap = imp_implementationWithBlock(^id(id cls, void *zone) {
@@ -365,9 +377,7 @@ static void fuxiHookFallbackAlloc(const char *fallback, const char *split1080) {
         if (own) method_setImplementation(m, swap);
     }
 }
-// Round 14: Split1080 lays the 1080-wide notch screen out; on this punch-hole panel with large corner radii the time sits in the
-// rounded corner. Its class geometry is adjusted: the notch narrower (each ear's centre moves inward) and the bar taller (content
-// moves down). The original values go to the probe name.
+// Round 14+: inspect the active Split provider's notch/bar geometry for diagnostics.
 static double fuxiNotchW = -1, fuxiNotchH = -1, fuxiBarH = -1, fuxiLead = -1;
 static void fuxiHookSplitGeometry(const char *name) {
     Class meta = objc_getMetaClass(name);
@@ -396,15 +406,17 @@ static void fuxiHookSplitGeometry(const char *name) {
 static void fuxiHookStatusBars(void) {
     static BOOL allocHooked;
     static BOOL geometryHooked;
-    if (!geometryHooked && objc_getClass("STUIStatusBarVisualProvider_Split1080")) {
+    if (!geometryHooked && (objc_getClass("STUIStatusBarVisualProvider_Split1125") || objc_getClass("STUIStatusBarVisualProvider_Split1080"))) {
         geometryHooked = YES;
+        fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1125");
+        fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1125");
         fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1080");
         fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1080");
     }
     if (!allocHooked && objc_getClass("STUIStatusBarVisualProvider_Fallback")) {
         allocHooked = YES;
-        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1080");
-        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
     }
     if (!fuxiSubclassHooks) {
         static const char *const stui[] = {"STUIStatusBarVisualProvider_iOS", "STUIStatusBarVisualProvider_Phone",
@@ -412,8 +424,8 @@ static void fuxiHookStatusBars(void) {
         static const char *const uikit[] = {"_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
                                             "_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_DynamicSplit"};
         for (unsigned i = 0; i < 4; ++i) {
-            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1080");
-            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
         }
     }
     SEL layout = sel_registerName("layoutSubviews");
@@ -816,9 +828,27 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     return source
 
 
-def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, work):
-    if dest.is_file():
-        return dest
+APPSYNC_OS_ASSETS = (
+    ('usr/libexec/installd', False),
+    ('System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+     'com.apple.MobileInstallationHelperService.xpc', True),
+    ('System/Library/CoreServices/SpringBoard.app', True),
+)
+APPSYNC_REQUIRED_FILES = (
+    'usr/libexec/installd',
+    'System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+    'com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService',
+    'System/Library/CoreServices/SpringBoard.app/SpringBoard',
+)
+
+
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, keep_dmg, mod, work):
+    need_launchd = launchd_dest is not None and not launchd_dest.is_file()
+    need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
+    need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
+    need_appsync = appsync_dest is not None and any(not (appsync_dest / rel).is_file() for rel in APPSYNC_REQUIRED_FILES)
+    if not (need_launchd or need_bt or need_bt_audio or need_appsync):
+        return
     sys.path.insert(0, str(unixnu / 'scripts'))
     from unixnu.cli import parser as cli_parser
     from unixnu.config import Context
@@ -831,54 +861,48 @@ def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, wor
     if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
         aea.unlink()
     try:
-        mount_work = work / 'os-launchd-mount'
+        mount_work = work / 'os-assets-mount'
         mount_work.mkdir(parents=True, exist_ok=True)
         with mod.os_mount(os_dmg, mount_work) as mount:
-            src = mount / 'System/Library/xpc/launchd.plist'
-            if not src.is_file():
-                raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(src.read_bytes())
+            if need_launchd:
+                src = mount / 'System/Library/xpc/launchd.plist'
+                if not src.is_file():
+                    raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
+                launchd_dest.parent.mkdir(parents=True, exist_ok=True)
+                launchd_dest.write_bytes(src.read_bytes())
+            if need_bt:
+                src = mount / 'usr/sbin/bluetoothd'
+                if not src.is_file():
+                    raise SystemExit(f'Missing usr/sbin/bluetoothd in mounted OS image {mount}')
+                bluetoothd_dest.parent.mkdir(parents=True, exist_ok=True)
+                bluetoothd_dest.write_bytes(src.read_bytes())
+            if need_bt_audio:
+                src = mount / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
+                if not src.is_dir():
+                    raise SystemExit(f'Missing System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver in {mount}')
+                if bt_audio_dest.exists():
+                    shutil.rmtree(bt_audio_dest)
+                bt_audio_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, bt_audio_dest, symlinks=True)
+            if need_appsync:
+                for rel, is_dir in APPSYNC_OS_ASSETS:
+                    src = mount / rel
+                    dst = appsync_dest / rel
+                    if is_dir:
+                        if not src.is_dir():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(src, dst)
+                    else:
+                        if not src.is_file():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
     finally:
         if not keep_dmg and os_dmg.is_file():
             os_dmg.unlink()
-    return dest
-
-
-def ensure_os_bt_files(unixnu, device, os_profile, bt_root, keep_dmg, mod, work):
-    bt_bin = bt_root / 'usr/sbin/bluetoothd'
-    bt_hal = bt_root / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
-    if bt_bin.is_file() and bt_hal.is_dir():
-        return bt_root
-    sys.path.insert(0, str(unixnu / 'scripts'))
-    from unixnu.cli import parser as cli_parser
-    from unixnu.config import Context
-    from unixnu.ipsw import Ipsw
-
-    cli = cli_parser().parse_args(['build', 'kernel', '--os', os_profile, '-D', str(device)])
-    ctx = Context(cli)
-    os_dmg = Ipsw(ctx).disk_image('OS')
-    aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
-    if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-        aea.unlink()
-    try:
-        mount_work = work / 'os-bt-mount'
-        mount_work.mkdir(parents=True, exist_ok=True)
-        with mod.os_mount(os_dmg, mount_work) as mount:
-            src_bin = mount / 'usr/sbin/bluetoothd'
-            if not src_bin.is_file():
-                raise SystemExit(f'Missing usr/sbin/bluetoothd in mounted OS image {mount}')
-            bt_bin.parent.mkdir(parents=True, exist_ok=True)
-            bt_bin.write_bytes(src_bin.read_bytes())
-            src_hal = mount / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
-            if src_hal.is_dir():
-                shutil.rmtree(bt_hal, ignore_errors=True)
-                bt_hal.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src_hal, bt_hal)
-    finally:
-        if not keep_dmg and os_dmg.is_file():
-            os_dmg.unlink()
-    return bt_root
 
 
 def main():
@@ -889,12 +913,19 @@ def main():
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
     parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
-    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for launchd.plist extraction when --wifi is set')
+    parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
+    parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
+    parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
+    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
+    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
-    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting launchd.plist')
-    parser.add_argument('--bluetooth', action='store_true', help='Bundle signed QcaBluetooth userspace, WCN7850 BT firmware, and BTAudioHALPlugin.driver')
-    parser.add_argument('--qca-bluetooth', type=Path, default=None, help='Path to QcaBluetooth checkout')
-    parser.add_argument('--os-bt-dir', type=Path, default=None, help='Cached OS bluetoothd + BTAudioHALPlugin.driver root')
+    parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
+    parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
+    parser.add_argument('--os-appsync-root', type=Path, default=None, help='Cached original OS assets root for AppSync (installd, helper, SpringBoard)')
+    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
     device = Path(__file__).resolve().parents[1]
@@ -959,8 +990,28 @@ def main():
             path.write_text(original)
     wifi_report = None
     wifi_cache_report = None
+    audio_report = None
+    bluetooth_report = None
+    appsync_report = None
+    appleid_report = None
+    system_bundles = ()
+    system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
+        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth)
+        need_bt_audio = args.target != 'macos27' and args.audio
+        need_appsync = args.target != 'macos27' and args.appsync
+        plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
+                      if need_launchd else None)
+        bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
+                           if args.bluetooth else None)
+        bt_audio_path = ((args.os_bt_audio_plugin.expanduser().resolve() if args.os_bt_audio_plugin else (work / 'BTAudioHALPlugin.driver'))
+                         if need_bt_audio else None)
+        appsync_os_root = ((args.os_appsync_root.expanduser().resolve() if args.os_appsync_root else (work / 'os-appsync'))
+                           if need_appsync else None)
+        if need_launchd or args.bluetooth or need_bt_audio or need_appsync:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, args.keep_dmg, mod, work)
+
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
             [sys.executable, str(unixnu / 'scripts/make-gpu-addon.py'), '--publish', '--no-daemon', str(candidate_addon)],
@@ -968,6 +1019,77 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
+        if args.audio:
+            audio_dir = work / 'audio'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-audio-hal.py'), str(audio_dir), args.target],
+                cwd=device,
+                check=True,
+            )
+            audio_report = json.loads((audio_dir / 'report.json').read_text())
+            audio_prefix = 'Library/Audio/Plug-Ins/HAL/ShengAudio.driver' if args.target == 'macos27' else 'audio/ShengAudio.driver'
+            audio_bundles = [audio_prefix, str(audio_dir / 'ShengAudio.driver')]
+            if bt_audio_path is not None:
+                audio_bundles += ['audio/BTAudioHALPlugin.driver', str(bt_audio_path)]
+                system_bundles = ('BTAudioHALPlugin.driver',)
+            audio_addon = work / 'gpuaddon-audio.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(audio_addon), *audio_bundles],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = audio_addon
+        if args.bluetooth:
+            bt_dir = work / 'bluetooth'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-bluetooth-userspace.py'),
+                 str(bt_dir), args.target, '--unixnu', str(unixnu), '--bluetoothd', str(bluetoothd_path)],
+                cwd=device,
+                check=True,
+            )
+            bluetooth_report = json.loads((bt_dir / 'report.json').read_text())
+            bt_dirs = []
+            for prefix, relative in bluetooth_report['directories'].items():
+                bt_dirs += [prefix, str(bt_dir / relative)]
+            bt_addon = work / 'gpuaddon-bluetooth.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_addon), *bt_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_addon
+        bt_job_overrides = bluetooth_report.get('launchd_job_overrides') if bluetooth_report else None
+        appleid_daemons_dir = None
+        if args.appleid and args.target != 'macos27':
+            appleid_dir = work / 'appleid'
+            appleid_cmd = [
+                sys.executable, str(device / 'scripts/build-appleid-userspace.py'),
+                str(appleid_dir), args.target,
+            ]
+            if args.absinthe_relay:
+                appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
+            if args.fpengine_bin is not None:
+                appleid_cmd += ['--fpengine-bin', str(args.fpengine_bin)]
+            if args.fp_engines_dir is not None:
+                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
+            subprocess.run(appleid_cmd, cwd=device, check=True)
+            appleid_report = json.loads((appleid_dir / 'report.json').read_text())
+            appleid_dirs = []
+            for prefix, relative in appleid_report.get('directories', {}).items():
+                appleid_dirs += [prefix, str(appleid_dir / relative)]
+            if appleid_dirs:
+                appleid_addon = work / 'gpuaddon-appleid.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(appleid_addon), *appleid_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = appleid_addon
+            if (appleid_dir / 'daemons').is_dir():
+                appleid_daemons_dir = appleid_dir / 'daemons'
         if args.wifi:
             wifi_dir = work / 'wifi'
             subprocess.run(
@@ -977,15 +1099,16 @@ def main():
                 check=True,
             )
             wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            if appleid_daemons_dir is not None:
+                for plist_file in sorted(appleid_daemons_dir.glob('*.plist')):
+                    shutil.copy2(plist_file, wifi_dir / 'daemons' / plist_file.name)
             extra = []
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
             if args.target != 'macos27':
-                plist_path = (args.os_launchd_plist.expanduser().resolve()
-                              if args.os_launchd_plist else (work / 'os-launchd.plist'))
-                ensure_os_launchd_plist(unixnu, device, args.os, plist_path, args.keep_dmg, mod, work)
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
+                    None, bt_job_overrides,
                 )
                 wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
                 extra += ['xpc', str(wifi_dir / 'xpc')]
@@ -1002,106 +1125,48 @@ def main():
                 check=True,
             )
             candidate_addon = combined_addon
-        audio_hal_script = Path(__file__).resolve().parent / 'build-sheng-audio-hal.py'
-        if audio_hal_script.is_file():
-            audio_out = work / 'audio-hal'
-            subprocess.run([sys.executable, str(audio_hal_script), str(audio_out), 'arm64e-apple-ios27.0'], check=True)
-            driver_dir = audio_out / 'ShengAudio.driver'
-            cur = bytearray(candidate_addon.read_bytes())
-            if cur[:8] != b'NGPUADD2':
-                raise SystemExit('Unexpected gpuaddon magic before appending ShengAudio.driver')
-            cur_count, cur_res, cur_total = struct.unpack_from('<IIQ', cur, 8)
-            if cur_total != len(cur):
-                raise SystemExit(f'NGPUADD2 length mismatch: {cur_total} != {len(cur)}')
-            added = 0
-            for fp in sorted(driver_dir.rglob('*')):
-                if not fp.is_file():
-                    continue
-                rel = 'audio/ShengAudio.driver/' + fp.relative_to(driver_dir).as_posix()
-                raw = fp.read_bytes()
-                packed = zlib.compress(raw, 6)
-                mode = 0o755 if fp.name == 'ShengAudio' else 0o644
-                name_b = rel.encode('utf-8') + b'\x00'
-                rec = bytearray()
-                rec.extend(struct.pack('<IIQQ', len(name_b), mode, len(raw), len(packed)))
-                rec.extend(name_b)
-                rec.extend(b'\x00' * ((-len(name_b)) & 7))
-                rec.extend(packed)
-                rec.extend(b'\x00' * ((-len(packed)) & 7))
-                cur.extend(rec)
-                added += 1
-            struct.pack_into('<IIQ', cur, 8, cur_count + added, cur_res, len(cur))
-            candidate_addon.write_bytes(cur)
-            print(f'PASS: appended ShengAudio.driver ({added} files) into NGPUADD2 ({len(cur)} bytes)')
-        if args.bluetooth:
-            bt_script = Path(__file__).resolve().parent / 'build-bluetooth-userspace.py'
-            qbt_path = (args.qca_bluetooth.expanduser().resolve() if args.qca_bluetooth else (device.parent / 'QcaBluetooth').resolve())
-            bt_os_root = (args.os_bt_dir.expanduser().resolve() if args.os_bt_dir else (work / 'os-bt'))
-            ensure_os_bt_files(unixnu, device, args.os, bt_os_root, args.keep_dmg, mod, work)
-            bt_out = work / 'bluetooth'
-            subprocess.run([
-                sys.executable, str(bt_script), str(bt_out), 'ios27',
-                '--os-root', str(bt_os_root), '--component', str(qbt_path),
-            ], check=True)
-            bt_report = json.loads((bt_out / 'report.json').read_text())
-            cur = bytearray(candidate_addon.read_bytes())
-            cur_count, cur_res, cur_total = struct.unpack_from('<IIQ', cur, 8)
-            assert cur[:8] == b'NGPUADD2' and cur_total == len(cur)
-            bt_added = 0
-            def _append_tree(prefix, src_dir):
-                nonlocal bt_added
-                for fp in sorted(src_dir.rglob('*')):
-                    if not fp.is_file():
-                        continue
-                    rel = prefix.rstrip('/') + '/' + fp.relative_to(src_dir).as_posix()
-                    raw_b = fp.read_bytes()
-                    packed_b = zlib.compress(raw_b, 6)
-                    st_mode = fp.stat().st_mode & 0o777
-                    mode_b = 0o755 if (st_mode & 0o111) else 0o644
-                    name_b = rel.encode('utf-8') + b'\x00'
-                    rec = bytearray()
-                    rec.extend(struct.pack('<IIQQ', len(name_b), mode_b, len(raw_b), len(packed_b)))
-                    rec.extend(name_b)
-                    rec.extend(b'\x00' * ((-len(name_b)) & 7))
-                    rec.extend(packed_b)
-                    rec.extend(b'\x00' * ((-len(packed_b)) & 7))
-                    cur.extend(rec)
-                    bt_added += 1
-            for prefix, rel_dir in bt_report.get('directories', {}).items():
-                _append_tree(prefix, bt_out / rel_dir)
-            struct.pack_into('<IIQ', cur, 8, cur_count + bt_added, cur_res, len(cur))
-            candidate_addon.write_bytes(cur)
-            print(f'PASS: appended QcaBluetooth runtime + firmware ({bt_added} files) into NGPUADD2 ({len(cur)} bytes)')
-        hashes = mod.addon_hashes(candidate_addon, work / 'addon')
+        elif args.target != 'macos27' and bt_job_overrides:
+            empty_daemons = work / 'empty-daemons'
+            empty_daemons.mkdir(exist_ok=True)
+            bt_xpc = work / 'bt-xpc/launchd.plist'
+            wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, None, bt_job_overrides)
+            wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
+            bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_cache_addon), 'xpc', str(bt_xpc.parent)],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_cache_addon
+        if need_appsync:
+            appsync_dir = work / 'appsync'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-appsync.py'),
+                 '--unixnu', str(unixnu), '--os-root', str(appsync_os_root), '--output', str(appsync_dir)],
+                cwd=device,
+                check=True,
+            )
+            appsync_report = json.loads((appsync_dir / 'report.json').read_text())
+            appsync_dirs = []
+            for prefix, relative in appsync_report['directories'].items():
+                appsync_dirs += [prefix, str(appsync_dir / relative)]
+            appsync_addon = work / 'gpuaddon-appsync.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(appsync_addon), *appsync_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            system_executables.update(appsync_report.get('system_executables', {}))
+            candidate_addon = appsync_addon
+        hashes = mod.addon_hashes(
+            candidate_addon, work / 'addon',
+            system_bundles=system_bundles,
+            system_executables=system_executables or None,
+        )
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
-        if args.bluetooth:
-            bthal_dir = bt_os_root / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
-            if bthal_dir.is_dir():
-                cur = bytearray(candidate_addon.read_bytes())
-                cur_count, cur_res, cur_total = struct.unpack_from('<IIQ', cur, 8)
-                assert cur[:8] == b'NGPUADD2' and cur_total == len(cur)
-                hal_added = 0
-                for fp in sorted(bthal_dir.rglob('*')):
-                    if not fp.is_file():
-                        continue
-                    rel = 'audio/BTAudioHALPlugin.driver/' + fp.relative_to(bthal_dir).as_posix()
-                    raw_b = fp.read_bytes()
-                    packed_b = zlib.compress(raw_b, 6)
-                    st_mode = fp.stat().st_mode & 0o777
-                    mode_b = 0o755 if (st_mode & 0o111) else 0o644
-                    name_b = rel.encode('utf-8') + b'\x00'
-                    rec = bytearray()
-                    rec.extend(struct.pack('<IIQQ', len(name_b), mode_b, len(raw_b), len(packed_b)))
-                    rec.extend(name_b)
-                    rec.extend(b'\x00' * ((-len(name_b)) & 7))
-                    rec.extend(packed_b)
-                    rec.extend(b'\x00' * ((-len(packed_b)) & 7))
-                    cur.extend(rec)
-                    hal_added += 1
-                struct.pack_into('<IIQ', cur, 8, cur_count + hal_added, cur_res, len(cur))
-                candidate_addon.write_bytes(cur)
-                print(f'PASS: appended Apple-signed BTAudioHALPlugin.driver ({hal_added} files) after owner-trust scan ({len(cur)} bytes)')
         candidate_trust = work / 'owner-trust.bundle'
         subprocess.run(
             [sys.executable, str(unixnu / 'scripts/trust-append-module.py'), str(apple_trust), str(candidate_trust), *hashes],
@@ -1123,8 +1188,16 @@ def main():
         report['wifi'] = wifi_report
     if wifi_cache_report is not None:
         report['wifi_launchd_cache'] = wifi_cache_report
+    if audio_report is not None:
+        report['audio_hal'] = audio_report
+    if bluetooth_report is not None:
+        report['bluetooth'] = bluetooth_report
+    if appsync_report is not None:
+        report['appsync'] = appsync_report
+    if appleid_report is not None:
+        report['appleid'] = appleid_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU+WiFi addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':
