@@ -22,12 +22,16 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
+extern "C" void fuxi_haptics_probe(void); // FuxiHapticsProbe.cpp, PM8550B HAP525_HV LRA (default haptics=1; 0 disables)
 extern "C" void fuxi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
-extern "C" void sheng_bluetooth_probe(void) __attribute__((weak_import));   // BluetoothProbe.cpp, boot-arg bluetooth=1 (round 72)
-extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=2 (own thread)
-extern "C" void sheng_battery_probe(void);
-extern "C" void sheng_audio_probe(void);     // AudioProbe.cpp (iOS 17 fuxi port), after the DSP; audio=0 turns it off
+extern "C" void sheng_bluetooth_probe(void); // BluetoothProbe.cpp, boot-arg bluetooth=1 (own thread)
+extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (survey) / adsp=2 (DSP + GLINK)
+extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
+extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=1 (silent serve; audio=0 disables)
+extern "C" void fuxi_usb_probe(void);     // UsbProbe.cpp, boot-arg usb=1 (native AppleUSBXDCI device stack)
+extern "C" void fuxi_cpufreq_wake(void);  // CpuFreqProbe.cpp: wake governor out of idlePoll immediately on input
+extern "C" void fuxi_gpu_dcvs_wake(void); // GpuPowerProbe.cpp: wake GPU DCVS out of idlePoll immediately on touch
 
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -163,10 +167,18 @@ void native_hid_input_observed(unsigned event, int result) {
         native_hid_input_events[event] = native_hid_input_events[event] + 1;
         native_hid_input_results[event] = result;
     }
-    if (event == 6 && native_touch_report_ring) {
-        const uint32_t n = native_touch_report_count;
-        native_touch_report_ring[n & 65535] = mach_absolute_time();
-        native_touch_report_count = n + 1;
+    if (event == 6) {
+        if (native_touch_report_ring) {
+            const uint32_t n = native_touch_report_count;
+            native_touch_report_ring[n & 65535] = mach_absolute_time();
+            native_touch_report_count = n + 1;
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        fuxi_cpufreq_wake();
+        fuxi_gpu_dcvs_wake();
+    } else if (event == 4 || event == 5) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        fuxi_cpufreq_wake();
     }
 }
 
@@ -178,12 +190,14 @@ void native_hid_input_probe(void) {
     if (native_hid_stage) return;
     native_hid_stage = 1;
     fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
+    fuxi_haptics_probe();  // PM8550B HAP525_HV LRA haptics (default haptics=1; 0 disables), see FuxiHapticsProbe.cpp
     fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
     sheng_wifi_probe();
-    if (sheng_bluetooth_probe) sheng_bluetooth_probe();
-    sheng_adsp_probe();
-    sheng_battery_probe();
-    sheng_audio_probe();
+    sheng_bluetooth_probe(); // WCN7850 GENI UART14 + QcaBluetooth + UART.SK (boot-arg bluetooth=1), see BluetoothProbe.cpp
+    sheng_adsp_probe();      // SM8550 ADSP survey (default adsp=1) or DSP+GLINK (adsp=2), see AdspProbe.cpp
+    sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
+    sheng_audio_probe();     // Dual CS35L41 + AudioReach + ShengAudio service (default audio=1; audio=0 disables), see AudioProbe.cpp
+    fuxi_usb_probe();        // SM8550 DWC3 + AppleUSBXDCI native USB device stack (boot-arg usb=1), see UsbProbe.cpp
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",

@@ -1901,6 +1901,8 @@ void gpuPerfTick(uint64_t busyTicks) {
  lastBusy=busyTicks;
 }
 volatile bool gGpuDisplayPowered = true;
+static volatile uint32_t gGpuDcvsWakeSeq;
+static volatile uint32_t gGpuDcvsWantInputWake;
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 3);
@@ -1930,11 +1932,28 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 300) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
-    bool idle = false;
+    bool idle = false, idlePoll = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
         const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        IOSleep(dispOn ? 16 : 200);
+        const uint32_t sleepMs = dispOn ? (idlePoll ? 48u : 16u) : 200u;
+        if (dispOn && boostAbs && &native_hid_input_events && cur < kGpuTop) {
+            const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
+            if (native_hid_input_events[6] != touches) {
+                __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
+            } else {
+                assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+                if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake || native_hid_input_events[6] != touches) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            IOSleep(sleepMs);
+        }
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -2024,6 +2043,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
+        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd;
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}
@@ -2379,6 +2399,18 @@ void probeThread(void *, wait_result_t) {
 
 extern "C" void fuxi_gpu_display_power(bool on) {
     __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
+    if (on) {
+        __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGpuDcvsWakeSeq);
+    }
+}
+
+extern "C" void fuxi_gpu_dcvs_wake(void) {
+    if (!__atomic_load_n(&gGpuDcvsWantInputWake, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGpuDcvsWakeSeq);
+    }
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

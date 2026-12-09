@@ -43,6 +43,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -79,10 +80,6 @@ extern volatile int32_t native_thermal_now[8];
 extern volatile uint32_t native_thermal_lmh[3][8];
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 uint64_t sheng_cpu_idle_mach(int cpu);
-// fuxi: weak DEFINITIONS, not declarations. armcpu_platform owns these counters when it is linked in; the kernel's
-// static arm64e link still needs a definition here for builds that omit it, and an undefined symbol fails the link.
-__attribute__((weak)) volatile uint32_t armcpu_ipi_matrix[8][8] = {}, armcpu_timer_gap[8][5] = {}, armcpu_timer_next[8][6] = {};
-__attribute__((weak)) volatile uint64_t armcpu_ipi_bt[64][7] = {}, armcpu_ipi_ref = 0, armcpu_timer_early[8] = {};
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
@@ -169,6 +166,8 @@ void voteDomain(unsigned d) {
 
 struct Levels;
 static volatile bool gDisplayPowered = true;
+static volatile uint32_t gGovWakeSeq;
+static volatile uint32_t gGovWantInputWake;
 static uint8_t gL3Index[kLutEntries];
 static uint32_t gL3KHz[kLutEntries];
 static unsigned gL3Count;
@@ -726,10 +725,27 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
-    bool fastPoll = false;
+    bool fastPoll = false, idlePoll = false, prevBoost = false;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        IOSleep(dispSleep ? 100 : (fastPoll ? 8 : 16));
+        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
+        if (!dispSleep && !prevBoost && boostAbs) {
+            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
+            if (hidActivity() != hidCount) {
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            } else {
+                assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+                if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || hidActivity() != hidCount) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            IOSleep(sleepMs);
+        }
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -757,6 +773,7 @@ void governorThread(void *, wait_result_t) {
         const bool framing = displayOn && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = displayOn && t < boostEnd;
+        prevBoost = boost;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -816,7 +833,9 @@ void governorThread(void *, wait_result_t) {
             if (framing)
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * gFramePct) ++want;
             if (d > 0) {
-                quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
+                // Only treat >= 20% P/Prime cluster activity as active for the 192 ms half-max hold
+                // so light background/10 Hz UI wakes do not pin d1 at ~1443 MHz while idle.
+                quietNs[d] = busy[d] < 200 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
                 else if (displayOn && quietNs[d] < 192000000ull)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
@@ -875,6 +894,8 @@ void governorThread(void *, wait_result_t) {
         snapshotMemBcm();
         IOLockUnlock(gLock);
         fastPoll = displayOn && (framing || boost || busy[1] >= 350 || busy[2] >= 350);
+        idlePoll = displayOn && !fastPoll && busy[0] < 200 &&
+                   quietNs[1] >= 192000000ull && quietNs[2] >= 192000000ull;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
@@ -1005,11 +1026,23 @@ extern "C" void sheng_cpufreq_poll(void) {
 
 extern "C" void fuxi_cpufreq_display_power(bool on) {
     __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    if (on) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
+}
+
+extern "C" void fuxi_cpufreq_wake(void) {
+    if (!__atomic_load_n(&gGovWantInputWake, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGovWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 72, boostResumeC = 0, memBcmEn = 1;
+    unsigned boostEn = 0, boostMaxC = 75, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
