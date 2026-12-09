@@ -9,11 +9,13 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/task.h>
+#include <sys/systm.h>
 #include "ShengAudioAbi.h"
 
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type);   // retained; null when absent
 extern "C" int sheng_audio_request(uint32_t selector);                     // 0 accepted
-extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms);
+extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms);       // 0 accepted
 // [0] service state (1 published; negative: the step that failed), [1] opens, [2] closes, [3] requests, [4] refused requests,
 // [5] memory maps
 extern "C" {volatile int32_t native_audio_service[10];}
@@ -107,7 +109,7 @@ public:
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
         IOBufferMemoryDescriptor *m = sheng_audio_memory(type);
-        if (!m) {native_audio_service[8] = native_audio_service[8] + 1; return kIOReturnBadArgument;}   // fuxi round 40 probe
+        if (!m) {native_audio_service[8] = native_audio_service[8] + 1; return kIOReturnBadArgument;}
         *options = 0;
         *memory = m;   // the caller consumes the reference
         native_audio_service[5] = native_audio_service[5] + 1;

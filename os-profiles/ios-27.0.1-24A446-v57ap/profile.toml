@@ -75,6 +75,20 @@ amfi-only-platform-code = 1
 "product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
 
 
+
+# /product/audio acoustic-id (MobileGestalt AcousticID): V57AP 24A446 carries only
+# /System/Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist; without it
+# AcousticID=0 makes VirtualAudio DeferredInitialization -> RoutingManager fail to
+# load AID0 and stay at mDeferredInitializationState=1 ("No Audio Device Available").
+[adt.product.audio.u32]
+"acoustic-id" = 8023
+
+# /product/haptics so MobileGestalt answers DeviceSupportsHaptics=true and
+# CoreHaptics/VirtualAudio routes ringtones, UI feedback and haptics to Actuator.
+[adt.product.haptics.u32]
+"closed-loop" = 1
+"supports-3rd-party-haptics" = 1
+"power-control-features" = 2
 [payload.adt]
 "chip_id" = "8150"
 root_match_volume_uuid = "A2237493-68A2-454A-BC51-E8F295BE13DF"
