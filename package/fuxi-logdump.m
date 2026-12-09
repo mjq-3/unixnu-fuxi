@@ -10,12 +10,9 @@
 // Optional: /private/var/ngpu/etc/logdump/processes.txt, one process name (or path part) per line, replaces the built-in list.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -36,8 +33,12 @@ typedef struct fx_stream_entry {
 typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
-    "audiomxd", "VirtualAudio", "mediaserverd",
-    "hapticd", "mediaplaybackd", "AudioConverterService", "VoiceMemos", "voicememod",
+    "wifid", "WiFiPolicy", "wifianalyticsd", "wifip2pd", "configd", "ipconfig", "Preferences", "symptomsd",
+    "appstored", "AppStore", "storekitd", "itunesstored", "akd", "adid", "fairplayd", "fairplayd.H2", "fairplaydeviceidentityd", "MobileGestaltHelper", "mobilegestalt-helper", "mobileactivationd", "apsd",
+    "identityservicesd", "accountsd", "appattestd", "devicecheckd", "DeviceCheck", "trustd", "weatherd", "Weather",
+    "WeatherKit", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
+    "gamed", "cloudd", "itunescloudd", "searchpartyd", "softwareupdated", "mobileassetd", "nehelper", "nesessionmanager",
+    "dmd", "remotemanagementd", "Setup", "lockdownd", "absd", "keybagd", "securityd", "coreauthd",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -90,40 +91,10 @@ static bool wanted(const char *path)
     return false;
 }
 
-static bool noisy(const char *text)
-{
-    static const char *const skip[] = {
-        "MediaSafetyNet", "runningboardd", "Decoded RBSProcessHandle",
-        "Received state update", "Update skipped", "Hit the server",
-        "CFPrefsManagedSource", "Update delivered for", "Country code",
-        "country code", "Ping timer fired", "IOPowerSources",
-        "com.apple.iokit.powerdxpc", "Monitoring process with pid",
-        "Updating configuration of monitor", "Successfully synced configuration",
-        "VirtualAudio_PlugIn.mm:5943", "VirtualAudio_PlugIn.mm:6300", "VirtualAudio_PlugIn.mm:6303",
-        "Checking whether the alternate", "Alternate device specification",
-        "Creating alternate vad specification",
-        "HALS_IOStreamDSP.cpp:756", "HALS_IOStreamDSP.cpp:642",
-        "BindingEvaluator::CreateWithBundleInfo", "Truncating a list of bindings",
-        "Successfully built alternate concrete route", "Alt VAD type", "Attempt ActivateFor",
-        "Using cached colistening", "Applying PolicyMute",
-        "nw_", "CFPrefs", "CloudKit", "APSConnection", "CKErrorDomain",
-        "Transaction created", "Transaction released", "rtaid::Manager",
-    };
-    for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
-    return false;
-}
-
 static bool urgent(const char *text)
 {
-    static const char *const words[] = {
-        "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
-        "EXCEPTION", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
-        "VirtualAudio", "Routing", "Deferred", "Speaker", "Graph", "Tuning", "Could not",
-        "Unknown product", "Initial route", "srzl", "ShengAudio", "PortManager", "SystemSettings",
-        "Haptic", "haptic", "Actuator", "DigitalMic", "AHSFirmwareReadyNotifier",
-        "Ringtone", "AudioConverter", "Record", "StartIO",
-    };
+    static const char *const words[] = {"rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
+                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1"};
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
 }
@@ -138,13 +109,6 @@ static double now(void)
 int main(void)
 {
     @autoreleasepool {
-        // Only run live console os_log streaming on usb_debug=true diagnostic builds.
-        char bootargs[1024] = {0};
-        size_t bootargs_len = sizeof(bootargs) - 1;
-        if (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) != 0 ||
-            !strstr(bootargs, "qcom-usb-debug=1")) {
-            return 0;
-        }
         // fuxi round 19: launchd did not start the job with StandardOutPath /dev/console (no AMFI exec line in round 18);
         // the console is opened here instead.
         const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
@@ -158,11 +122,21 @@ int main(void)
         char *(*formatted)(void *) = ls ? (char *(*)(void *))dlsym(ls, "os_log_copy_formatted_message") : NULL;
         printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d file %d processes %u\n", ls != NULL, forPid != NULL,
                resume != NULL, formatted != NULL, gFile != NULL, gProcessCount);
+        {   // fuxi round 79: MobileGestalt identity + activation answers for Apple ID / FairPlay / system-app networking diagnosis
+            void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+            CFTypeRef (*copyAnswer)(CFStringRef) = mg ? (CFTypeRef (*)(CFStringRef))dlsym(mg, "MGCopyAnswer") : NULL;
+            NSArray *keys = @[@"ProductType", @"HWModelStr", @"DeviceClass", @"UniqueChipID", @"DieId",
+                              @"SerialNumber", @"MLBSerialNumber", @"UniqueDeviceID", @"ActivationState",
+                              @"WifiAddress", @"RegionCode", @"ProductVersion", @"BuildVersion"];
+            for (NSString *key in keys) {
+                CFTypeRef v = copyAnswer ? copyAnswer((__bridge CFStringRef)key) : NULL;
+                printf("FXLOG mg %s = %s\n", key.UTF8String, v ? [[(__bridge id)v description] UTF8String] : "(null)");
+                if (v) CFRelease(v);
+            }
+        }
         if (!forPid || !resume || !formatted) {sleep(3600); return 1;}
         static double windowStart;
         static unsigned windowLines, dropped, layoutA, layoutB, seen, kept;
-        static volatile pid_t gAudiomxdPid = 0;
-        static volatile double gRespawnAt = 0.0;
         const double started = now();
         // 0x100 | 0x20: process info and log messages (the iOS 17 port's flags)
         void *stream = forPid(-1, 0x100 | 0x20, ^bool(fx_stream_entry *entry, int error) {
@@ -183,35 +157,40 @@ int main(void)
             if (seen <= 15) printf("FXLOG path @%zu %.80s\n", offset - 24, path);
             if (!wanted(path)) return true;
             if (offset == 52) ++layoutA; else ++layoutB;
-            const char *name = strrchr(path, '/');
-            name = name ? name + 1 : path;
-            if (gAudiomxdPid == 0 && entry->pid > 1 && !strcmp(name, "audiomxd")) {
-                gAudiomxdPid = entry->pid;
-            }
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
             ++kept;
+            const char *name = strrchr(path, '/');
+            name = name ? name + 1 : path;
             const double at = now() - started;
             if (gFile && gFileBytes < kFileCap) {
-                const int n = fprintf(gFile, "%9.3f %s[%d] %.400s\n", at, name, entry->pid, text);
+                const int n = fprintf(gFile, "%9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
                 if (n > 0) gFileBytes += (size_t)n;
                 fflush(gFile);
             }
-            if (!noisy(text)) {
-                const double t = now();
-                if (t - windowStart >= 1.0) {
-                    if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
-                    windowStart = t; windowLines = 0; dropped = 0;
-                }
-                const bool inBurst = (gRespawnAt > 0.0 && (t - gRespawnAt) < 20.0);
-                const unsigned normCap = inBurst ? 80 : 25;
-                const unsigned urgCap = inBurst ? 140 : 40;
-                const bool important = urgent(text);
-                if (windowLines < normCap || (important && windowLines < urgCap)) {
-                    ++windowLines;
-                    printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
-                } else ++dropped;
+            // console: 25 lines a second; past that only error-like lines, 40 a second at most
+            const double t = now();
+            if (t - windowStart >= 1.0) {
+                if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
+                windowStart = t; windowLines = 0; dropped = 0;
             }
+            const bool important = urgent(text);
+            // round 79: prioritize FairPlay, Anisette, AuthKit, TLS/trust, activation, and system-app network errors
+            const bool netfp = strstr(text, "FairPlay") || strstr(text, "fairplay") || strstr(text, "Anisette") || strstr(text, "anisette") ||
+                               strstr(text, "ADI") || strstr(text, "adi") || strstr(text, "vmm") || strstr(text, "AES") ||
+                               strstr(text, "AKAppleID") || strstr(text, "AuthKit") || strstr(text, "grandslam") || strstr(text, "gsa") ||
+                               strstr(text, "nsurl") || strstr(text, "CFNetwork") || strstr(text, "nw_") || strstr(text, "NECP") ||
+                               strstr(text, "necp") || strstr(text, "TLS") || strstr(text, "SSL") || strstr(text, "trust") ||
+                               strstr(text, "keychain") || strstr(text, "Keychain") || strstr(text, "keybag") || strstr(text, "AKS") ||
+                               strstr(text, "activation") || strstr(text, "Activation") || strstr(text, "xpc") || strstr(text, "mach") ||
+                               strstr(text, "JSCodeExecution") || strstr(text, "PresenterError") || strstr(text, "LoginAndUpdateAccount") ||
+                               strstr(text, "Absinthe") || strstr(text, "AppleAccount");
+            const bool noise = strstr(text, "PERF: [") || strstr(text, "MediaSafetyNet");
+            if (noise) {free(text); return true;}
+            if ((netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
+                ++windowLines;
+                printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
+            } else ++dropped;
             free(text);
             return true;
         });

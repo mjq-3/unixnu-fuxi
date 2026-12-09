@@ -161,7 +161,9 @@ kernel_args = [
   
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  "vsync=120",
+      "vt-direct=0",
+    "vt-hevc=0",
+    "vsync=120",
     "vsync-fixed=1",
   "offline-key-events=1",
   "aks=1",
