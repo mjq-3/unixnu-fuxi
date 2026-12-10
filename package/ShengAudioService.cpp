@@ -24,19 +24,19 @@ extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
 // [audio-clock]: the last host clock request: the step it stopped at (0 done, 1 address, 2 prepare, 3 read through the caller, 4 physical
 // address, 5 value), the caller's address, the physical address, the value the caller reads (bits).
 extern "C" {volatile uint64_t native_audio_clock[4];}
+static uint32_t gClockConstPatches = 0;
 
-// CoreAudio takes the host clock to be 24 MHz (the timer of Apple's chips; AudioGetHostClockFrequency and the audio server's IO clock
-// read one constant), so on this board's 19.2 MHz timer the audio server slept 512000 ticks (26.7 ms) for each 1024-frame cycle of
-// 21.3 ms and fell behind until a time stamp pulled it forward (i546: 858 of 1474 cycles 25 to 40 ms apart, skew down to -13052 frames,
-// stutter). The constant lives in the dyld shared cache, on a page with code, so the caller cannot write it; this sets the shared page
-// itself, once for every process. Only a 24 MHz value inside the shared region is changed.
+// Fallback for unscaled 19.2 MHz boots (timebase-hz=0): CoreAudio's host clock constant lives on a read-only __TEXT
+// page (shared cache), so patch its physical page once via phystokv() when kernel timebase differs from 24 MHz.
 static IOReturn setHostClock(task_t task, uint64_t address) {
-    constexpr uint64_t kApple = 0x4176e36000000000ULL;   // 24000000.0
+    constexpr uint64_t kApple = 0x4176e36000000000ULL;     // 24000000.0
+    constexpr uint64_t kAppleInv = 0x3e665e9f80f29212ULL;  // 1.0 / 24000000.0
+    constexpr uint64_t kFuxiInv = 0x3e6bf647612f3696ULL;   // 1.0 / 19200000.0
     native_audio_clock[1] = address;
     native_audio_clock[2] = 0;
     native_audio_clock[3] = 0;
     native_audio_clock[0] = 1;
-    if ((address & 7) || address < 0x180000000ULL || address >= 0x400000000ULL) return kIOReturnBadArgument;
+    if ((address & 7) || address < 0x100000000ULL || address >= 0x0001000000000000ULL) return kIOReturnBadArgument;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, 8, kIODirectionOut, task);
     if (!memory) return kIOReturnNoMemory;
     native_audio_clock[0] = 2;
@@ -58,11 +58,21 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
         const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
         const unsigned top = 63 - (unsigned)__builtin_clzll(hz);
         const uint64_t bits = (uint64_t)(1023 + top) << 52 | ((hz << (52 - top)) & ((1ULL << 52) - 1));
+        uint64_t target = 0;
+        if (seen == kApple || seen == bits) {
+            target = bits;
+        } else if (hz == 19200000ULL && (seen == kAppleInv || seen == kFuxiInv)) {
+            target = kFuxiInv;
+        }
         r = kIOReturnUnsupported;
-        if (*value == seen && (seen == kApple || seen == bits)) {
+        if (target && *value == seen) {
             native_audio_clock[0] = 5;
-            *value = bits;
-            __asm__ volatile("dsb sy" ::: "memory");
+            if (*value != target) {
+                *value = target;
+                __asm__ volatile("dc cvau, %0\ndsb ish\n" :: "r"(value) : "memory");
+                const uint32_t n = __atomic_add_fetch(&gClockConstPatches, 1u, __ATOMIC_RELAXED);
+                IOLog("[fuxi-audio-clk] const #%u va=%#llx -> %#llx\n", n, (unsigned long long)address, (unsigned long long)target);
+            }
             native_audio_clock[0] = 0;
             r = kIOReturnSuccess;
         }
