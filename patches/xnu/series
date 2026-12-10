@@ -26,5 +26,6 @@ fuxi-vmm-present-proc-filter.patch
 fuxi-pref-peer-trace.patch
 fuxi-appleid-compat-inject.patch
 linux-ptrauth-no-annotation.patch
-sheng-appsync-runtime.patch
-sheng-appsync-user-trust.patch
+fuxi-appsync-runtime.patch
+fuxi-appsync-user-trust.patch
+fuxi-virtual-timebase-24m.patch
