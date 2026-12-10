@@ -177,6 +177,7 @@ struct Audio {
     ShengAudioControl *ctl;
     int16_t *out;
     volatile uint32_t want;            // ShengAudioOutputRunning / ShengAudioInputRunning as the plug-in asks
+    volatile uint32_t reqSeq;          // incremented on every sheng_audio_request() to wake serve() immediately
     volatile uint32_t serving;         // the service accepts requests
     bool running, statusRead, tone;
     uint64_t next, done, first;        // playback periods: next to send, returned so far, the first of this run (all absolute)
@@ -208,8 +209,8 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOSimpleLockUnlock(gAudio.ringLock);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }
-// The next answer, waiting up to ms; false on timeout.
-bool nextAnswer(ArAnswer &a, uint32_t ms) {
+// The next answer, waiting up to ms; false on timeout (or immediately when seenReq changes in serve()).
+bool nextAnswer(ArAnswer &a, uint32_t ms, const uint32_t *seenReq = nullptr) {
     const uint64_t end = nowMs() + ms;
     for (;;) {
         uint8_t data[kMessage];
@@ -229,13 +230,16 @@ bool nextAnswer(ArAnswer &a, uint32_t ms) {
             native_audio_stats[12] = (int32_t)a.opcode;
             return true;
         }
+        if (seenReq && __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) != *seenReq) return false;
         const uint64_t now = nowMs();
         if (now >= end) return false;
         uint64_t deadline;
         clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
         IOLockLock(gAudio.lock);
-        if (!gAudio.ringCount) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
+        if (!gAudio.ringCount && (!seenReq || __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) == *seenReq))
+            IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
         IOLockUnlock(gAudio.lock);
+        if (seenReq && __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) != *seenReq) return false;
     }
 }
 bool send(const uint8_t *packet, uint32_t length) {return length && sheng_adsp_send(gAudio.channel, packet, length) == 0;}
@@ -694,8 +698,8 @@ void startOutput() {
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
-    // The plug-in adds each IO context's mix to the ring, so frames left from the last run must not be in it.
-    if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
+    // The ring is cleared on init, after each consumed period in submit(), and in stopOutput(),
+    // so do not wipe gAudio.out here (clearing on start raced with audiomxd writing short UI clicks).
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
     c->out_frames = 0;
     gAudio.inFlight = 0;
@@ -711,6 +715,7 @@ void stopOutput() {
     gAudio.running = false;
     graphs(AR_OP_GRAPH_STOP);
     powerDownAmps();
+    if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -804,6 +809,7 @@ void handle(const ArAnswer &a) {
 void serve(uint32_t ms) {
     const uint64_t end = ms ? nowMs() + ms : 0;
     for (;;) {
+        const uint32_t seenReq = __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE);
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
             // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
@@ -814,7 +820,7 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000, ms ? nullptr : &seenReq)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -895,6 +901,15 @@ bool micRail() {
     send(res.address, 1800);
     send(res.address + 4, 1);
     native_mic_stats[2] = 3;
+    // Xiaomi 13 (fuxi) DTBO routes BOB1 (bobb1, 3.30..3.96 V) to wcd938x-codec:cdc-vdd-mic-bias-supply.
+    // Without bobb1 enabled, WCD9385 MICBIAS1..4 have no input supply and ADC capture only returns noise floor.
+    QcomRpmhResource bob;
+    if (!qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {
+        send(bob.address + 8, 6);   // PMIC5_BOB_MODE_AUTO = 6 (PASS=2, PFM=4, AUTO=6, PWM=7)
+        send(bob.address, 3300);    // 3.30 V
+        send(bob.address + 4, 1);   // enable
+        native_mic_stats[2] = 7;
+    }
     return true;
 }
 
@@ -1300,6 +1315,7 @@ void audioThread(void *, wait_result_t) {
 }  // namespace
 
 // The plug-in's record of unanswered properties (ShengAudioDiag in the control page), for the log.
+extern "C" volatile uint32_t ml_timebase_user_fixups __attribute__((weak));
 extern "C" const ShengAudioDiag *sheng_audio_diag(void) {
     return gAudio.ctl ? reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gAudio.ctl) + SHENG_AUDIO_DIAG_OFFSET) : nullptr;
 }
@@ -1328,7 +1344,22 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     case ShengAudioStopInput: __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
     default: return -1;
     }
+    __atomic_fetch_add(&gAudio.reqSeq, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(gAudio.lock);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
+    // Wait synchronously (bounded 200 ms) for cold output/input bring-up so StartIO returns with
+    // amps and DSP graphs already live and the first short UI click or capture frame is not lost.
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) {
+        const uint32_t waitBit = (selector == ShengAudioStartOutput) ? ShengAudioOutputRunning :
+                                 (selector == ShengAudioStartInput && gAudio.micReady) ? ShengAudioInputRunning : 0u;
+        if (waitBit) {
+            for (unsigned i = 0; i < 40u; ++i) {
+                if (__atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE) & waitBit) break;
+                IOSleep(5);
+            }
+        }
+    }
     return 0;
 }
 
@@ -1377,9 +1408,10 @@ void halDiagRows() {
         if (++writesQuietTicks < 20u) return; // Throttle write-progress-only rows to every ~5 s (20 x 250 ms).
     }
     writesQuietTicks = 0;
-    IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d io pri %d tc %d req %u last %#llx\n",
+    const uint32_t tbFix = &ml_timebase_user_fixups ? ml_timebase_user_fixups : 0u;
+    IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx\n",
           dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, dg->mix_peak, dg->host_clock,
-          dg->host_clock_result, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
+          dg->host_clock_result, tbFix, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
     for (uint32_t i = lastDiag; i < dc && i < SHENG_AUDIO_DIAG_SLOTS; ++i) {
         const uint32_t v = dg->selector[i], w = dg->where[i];
         IOLog("fuxi hal: unknown #%u '%c%c%c%c' object %u scope '%c'\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), w >> 24,
