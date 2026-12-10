@@ -152,20 +152,18 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/wcn7850
           key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
-      - name: restore os launchd.plist cache
+      - name: restore appsync signer cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
-          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist
-          key: fuxi-os-launchd-plist-${{ inputs.os }}-v1
-      - name: restore os bluetooth cache
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
+      - name: restore os assets cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
-          path: |
-            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-bt
-            UniXNU-fuxi/.cache/firmware/qca
-          key: fuxi-os-bt-${{ inputs.os }}-v1
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
+          key: fuxi-os-assets-${{ inputs.os }}-v2
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
