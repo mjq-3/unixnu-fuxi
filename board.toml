@@ -128,6 +128,26 @@ text_fixups = [
   # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
   # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
   "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
+  # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
+  # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
+  # PlaybackAndRecord (0x10e468 tbz w9 -> nop, plus volume-mode 0x10e6e4 tbnz x0,#32 -> b +0xc0),
+  # and Broadcast (0x35ae74 tbz w0 -> nop), plus the Device_Speaker_Aspen speaker-protection
+  # audit terminate guard (0x173350 cbnz -> nop) and Playback's kHardwareOnlyReadOnly
+  # volume-mode precondition check (0x1464e0 b.ne -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix:
+  # 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
+  # otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
+  # causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
+  # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
+  # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
+  "VirtualAudio,31caac,f80a0994,000080d2",
 ]
 kernel_args = [
   "debug=0x14e",
@@ -140,7 +160,7 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "armcpu-edge=1",
   "edge-prime-cpu=7",
-  "jetsam-min-mb=128",
+  "jetsam-min-mb=256",
   "native-source-storage=1",
   "native-ufs-root=1",
   "vermeer-root-partition=unixnu",
@@ -155,16 +175,14 @@ kernel_args = [
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
-  
+  "offline-legacy-unit-scale=3",
   "offline-legacy-pm=1",
-  
-  
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-      "vt-direct=0",
-    "vt-hevc=0",
-    "vsync=120",
-    "vsync-fixed=1",
+  "vsync=120",
+  "vsync-fixed=1",
+  "vt-direct=0",
+  "vt-hevc=0",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
@@ -177,27 +195,25 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
+  "usb=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
   "buttons=1",
   "backlight=1",
   "adsp=2",
-    "wifi=5",
-    "wifi-aj=1",
+  "wifi=5",
+  "wifi-aj=1",
   "bluetooth=1",
   "touch-hid=1",
-      "ca-triple-buffer=1",
-    "ca-free-wakeup=1",
-    "jetsam-min-mb=256",
-    "audio=5",
-    "thermal=1",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
+  "audio=5",
+  "thermal=1",
   # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
-    "appsync=1",
+  "appsync=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
