@@ -234,6 +234,13 @@ target = "ios27"
 build = "24A446"
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 appsync = true
+# build-boot-runtime.py carries unchanged Apple bundles into the addon so the
+# audio server can still list them after our overlay hides its plug-in
+# directory. Those bundles keep Apple's own signature, which codesign --strict
+# on a current host calls "obsolete (custom omit rules)", so they must be
+# recorded as system bundles and skip the strict verify. Without this the
+# package step dies at verified_cdhash(BTAudioHALPlugin).
+audio_system_plugins = ["BTAudioHALPlugin.driver"]
 
 
 #
