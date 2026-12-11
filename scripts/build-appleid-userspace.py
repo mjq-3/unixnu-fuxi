@@ -39,7 +39,7 @@ def main():
     parser.add_argument('target', choices=('ios27', 'ios', 'macos27'))
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] written to etc/absinthe-relay.txt')
     parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine executable')
-    parser.add_argument('--fp-engines-dir', type=Path, default=DEVICE / '.fp-engines' if (DEVICE / '.fp-engines').is_dir() else None, help='Optional directory containing libCoreADI.so / libstoreapi.so (defaults to .fp-engines beside the device repository)')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
     args = parser.parse_args()
 
     out = args.output.resolve()
