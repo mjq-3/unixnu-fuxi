@@ -310,8 +310,41 @@ static NSURLRequest *fuxi_aa_url_request(id self, SEL _cmd) {
     return req;
 }
 
+static void fuxi_load_absinthe_relay(char *hostOut, size_t hostCap, uint16_t *portOut) {
+    strlcpy(hostOut, "192.168.1.25", hostCap);
+    *portOut = 16969;
+    static const char *const kPaths[] = {
+        "/private/var/db/fuxi-absinthe-relay.txt",
+        "/private/var/ngpu/etc/absinthe-relay.txt",
+    };
+    for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+        FILE *f = fopen(kPaths[i], "r");
+        if (!f) continue;
+        char line[128] = {0};
+        const char *got = fgets(line, sizeof(line), f);
+        fclose(f);
+        if (!got) continue;
+        line[strcspn(line, "\r\n \t#")] = 0;
+        if (!line[0]) continue;
+        uint16_t port = 16969;
+        char *colon = strchr(line, ':');
+        if (colon) {
+            *colon = 0;
+            unsigned long p = strtoul(colon + 1, NULL, 10);
+            if (p > 0 && p <= 65535) port = (uint16_t)p;
+        }
+        if (!line[0]) continue;
+        strlcpy(hostOut, line, hostCap);
+        *portOut = port;
+        return;
+    }
+}
+
 static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     if (!payload) return nil;
+    char host[64] = {0};
+    uint16_t port = 16969;
+    fuxi_load_absinthe_relay(host, sizeof(host), &port);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
     struct timeval tv = {10, 0};
@@ -319,16 +352,19 @@ static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(16969);
-    inet_pton(AF_INET, "192.168.1.25", &addr.sin_addr);
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        close(fd);
+        return nil;
+    }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return nil;
     }
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
-                      "POST /absinthe-sign HTTP/1.1\r\nHost: 192.168.1.25:16969\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-                      (unsigned long)payload.length);
+                      "POST /absinthe-sign HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      host, (unsigned)port, (unsigned long)payload.length);
     send(fd, hdr, (size_t)hl, 0);
     if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
     NSMutableData *resp = [NSMutableData data];
@@ -367,7 +403,7 @@ static id fuxi_aa_serial_number(id self, SEL _cmd) {
     auto orig = (id (*)(id, SEL))gOrigAaSerial;
     id s = orig(self, _cmd);
     if ([s isKindOfClass:NSString.class] && [(NSString *)s length] > 0) return s;
-    return @"C02FX24A4460";
+    return @"HPXHP9DMWR";
 }
 
 static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, NSData *data, BOOL isPlist) {
@@ -975,7 +1011,7 @@ static id fuxi_mescal_fp_init(id self, SEL _cmd, id type, id logKey, NSError **e
     }
     if (err) *err = nil;
     os_log(gLog, "FuxiAppleID: AMSMescalFairPlay init failed -> bare signer for sapd");
-    return class_createInstance(objc_getClass("AMSMescalFairPlay"), 0);
+    Class cls = objc_getClass("AMSMescalFairPlay"); return cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")) : nil;
 }
 
 static BOOL fuxi_mescal_fp_complete(id self, SEL _cmd) {
@@ -1162,10 +1198,40 @@ static void fuxi_install_hooks(void) {
     os_unfair_lock_unlock(&gLock);
 }
 
+static void fuxi_install_akd_aps_hook(void);
+
 static void fuxi_image_added(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
     (void)slide;
     fuxi_install_hooks();
+    const char *p = getprogname();
+    if (p && !strcmp(p, "akd")) fuxi_install_akd_aps_hook();
+}
+
+static id (*orig_aps_publicToken)(id, SEL) = nullptr;
+static id fuxi_aps_publicToken(id self, SEL _cmd) {
+    id tok = orig_aps_publicToken ? orig_aps_publicToken(self, _cmd) : nil;
+    if (tok) return tok;
+    static const uint8_t kFallbackApsToken[32] = {
+        0x46, 0x55, 0x58, 0x49, 0x41, 0x50, 0x53, 0x54,
+        0x4f, 0x4b, 0x45, 0x4e, 0x32, 0x34, 0x41, 0x34,
+        0x34, 0x36, 0x56, 0x35, 0x37, 0x41, 0x50, 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09
+    };
+    return [NSData dataWithBytes:kFallbackApsToken length:sizeof(kFallbackApsToken)];
+}
+
+static void fuxi_install_akd_aps_hook(void) {
+    static bool done = false;
+    if (done) return;
+    Class cls = objc_getClass("APSConnection");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("publicToken"));
+    if (!m) return;
+    orig_aps_publicToken = (id (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)fuxi_aps_publicToken);
+    done = true;
+    os_log(gLog, "FuxiAppleID: hooked -[APSConnection publicToken] in akd (bypass 118s APSTokenPopulate stall)");
 }
 
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
@@ -1176,20 +1242,18 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleActivation;
     } else if (!strcmp(prog, "akd")) {
         gRoles = kRoleKeychain | kRoleAnisette;
-    } else if (!strcmp(prog, "accountsd")) {
+        fuxi_install_akd_aps_hook();
+    } else if (!strcmp(prog, "accountsd") || !strcmp(prog, "appstored") ||
+               !strcmp(prog, "itunesstored") || !strcmp(prog, "amsaccountsd") ||
+               !strcmp(prog, "AppStore")) {
+        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
+        os_log(gLog, "FuxiAppleID: %{public}s dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", prog, h, h ? "ok" : (dlerror() ?: "?"));
+        if (h) return;
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-    } else if (!strcmp(prog, "appstored")) {
-        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
-        os_log(gLog, "FuxiAppleID: appstored dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", h, h ? "ok" : (dlerror() ?: "?"));
-        if (h) return;
-        gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-    } else if (!strcmp(prog, "itunesstored") ||
-               !strcmp(prog, "amsaccountsd") || !strcmp(prog, "AppStore")) {
-        gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     }
     if (gRoles != kRoleNone) {
         os_log(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);
