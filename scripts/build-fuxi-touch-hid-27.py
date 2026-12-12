@@ -355,6 +355,14 @@ def main():
                  'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
         compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
         adsp_objects.append(OUT / (stem + '.o'))
+    # USB-C owner: ShengBattery.cpp imports qcom_dwc3_vbus and the qcom_ucsi_* family as
+    # weak_import, but nothing in this fork builds drivers/QcomDwc3 (the upstream flow
+    # links libFuxiUsb.a from it), so the final kernel link reported every one of them
+    # missing. Compile the UCSI stubs, which answer "nothing on the cable", into this
+    # archive so the imports resolve.
+    compile_from_record(c_rec, pkg / 'FuxiUcsiStubs.c', OUT / 'FuxiUcsiStubs.o', extra=adsp_inc, is_cpp=False)
+    adsp_objects.append(OUT / 'FuxiUcsiStubs.o')
+
     # the firmware reader goes through the VFS: BSD flags
     bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
