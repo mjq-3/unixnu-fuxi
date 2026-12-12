@@ -1121,7 +1121,8 @@ def main():
     else:
         _work_cm = tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent)
     with _work_cm as td:
-        work = Path(td)        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
+        work = Path(td)
+        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
         need_appsync = args.target != 'macos27' and args.appsync
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
