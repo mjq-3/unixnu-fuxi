@@ -12,3 +12,13 @@ bool qcom_ucsi_polling(void) {return false;}
 uint32_t qcom_ucsi_request_data_host(uint8_t *out) {(void)out; return 0;}
 int qcom_ucsi_data_host(void) {return 0;}
 bool qcom_ucsi_connection(uint32_t *a, uint32_t *b) {if (a) *a = 0; if (b) *b = 0; return false;}
+
+/* fuxi 2026-12-12: HidInputProbe.cpp:200 calls fuxi_usb_probe(), which
+ * package/UsbProbe.cpp defines only as the entry point of the QcomDwc3 driver.
+ * That driver is a separate archive (libFuxiUsb.a) this fork does not build, so
+ * compiling UsbProbe.o here pulls in qcom_dwc3_bring_up/diag/host_load/publish,
+ * native_usb_stats and __GLOBAL__sub_I_QcomDwc3.cpp and still leaves
+ * fuxi_usb_probe undefined. Provide the entry point as a no-op instead: with no
+ * USB stack the native AppleUSBXDCI device path stays off, which is the same
+ * state as boot-arg usb=0. */
+void fuxi_usb_probe(void) {}
