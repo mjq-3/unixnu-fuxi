@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Explicit temporary bring-up policy for an unavailable watchdog backend and
-// heavy first-boot daemons (watchdogd, fairplayd.A2, adid, etc.).
+// heavy first-boot daemons (watchdogd, fairplayd.A2, etc.).
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
 
+// fuxi hardware watchdog (included below)
+static void fuxi_hwdt_start(void);
+void fuxi_panic_fb_install(void);   // FuxiHwdt.inc.c (claude 12-10)
+void fuxi_hwdt_mark_launchd(void);   // FuxiHwdt.inc.c (claude 12-10 v2)
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -17,16 +21,15 @@ static const char policy_head[] =
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 static const char lite_jobs[] =
- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+ "com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
  "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
- "com.apple.coresymbolicationd,com.apple.cameracaptured,com.apple.fairplayd.H2,com.apple.aonsensed,"
- "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,"
- "com.apple.lskdd,com.apple.airplayd";
+ "com.apple.coresymbolicationd,com.apple.cameracaptured,com.apple.aonsensed,"
+ "com.apple.fskitd,com.apple.fskit.fskitd,com.apple.FSKit.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.backupd,com.apple.lskdd";
 
 static char policy[4096], jobs[200], enable_jobs[200];
 volatile int sheng_watchdog_policy_status = -1;
@@ -64,6 +67,12 @@ static int append_job_state(const char **cursor, int disabled) {
 static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+ fuxi_panic_fb_install();
+ unsigned panic_test = 0;   // claude 12-10: prove panic -> fastboot before the hwdt arms
+ if (PE_parse_boot_argn("fuxi-panic-test", &panic_test, sizeof(panic_test)) && panic_test == 1)
+  panic("fuxi panic-fb test (fuxi-panic-test=1), before launchd");
+ fuxi_hwdt_mark_launchd();
+ fuxi_hwdt_start();
  proc_t p = process;
  int enabled = 0, error = 0, fd = -1;
  int32_t result = 0;
@@ -98,7 +107,25 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  policy[0] = 0;
  strlcat(policy, policy_head, sizeof(policy));
  if (enabled) strlcat(policy, policy_watchdogd, sizeof(policy));
- if (lite) for (const char *c = lite_jobs; *c;) { if ((error = append_job(&c))) return error; }
+ /* fuxi baseband step 1 (Claude 2026-12-08): lite's list disables com.apple.CommCenter, so with the modem brought up
+  * (fuxi-modem != 0) CommCenter never runs ("CommCenter is NOT running at 120 s") and no host NAS client attaches. Keep it
+  * when the modem is on; every other lite job stays disabled. enable-jobs cannot do this: it appends a second key for the
+  * same job and does not fit the 994-byte command line next to fuxi-modem=15. */
+ /* 12-09: only with fuxi-cc=1 (and the modem on). With fuxi-modem=15 alone CommCenter keeps SpringBoard at the Apple
+  * logo (v8c..v15, SpringBoard 3..11 MB), so the default stays lite's: CommCenter off, as in v5. */
+ unsigned modem = 0, cc = 0;
+ PE_parse_boot_argn("fuxi-modem", &modem, sizeof(modem));
+ PE_parse_boot_argn("fuxi-cc", &cc, sizeof(cc));
+ if (!cc) modem = 0;
+ if (lite) for (const char *c = lite_jobs; *c;) {
+  static const char commcenter[] = "com.apple.CommCenter";
+  if (modem && !strncmp(c, commcenter, sizeof(commcenter) - 1) && (c[sizeof(commcenter) - 1] == ',' || !c[sizeof(commcenter) - 1])) {
+   c += sizeof(commcenter) - 1;
+   if (*c == ',') ++c;
+   continue;
+  }
+  if ((error = append_job(&c))) return error;
+ }
  if (lite == 2) {
   const char *icon_agent = "com.apple.iconservices.iconservicesagent";
   if ((error = append_job(&icon_agent))) return error;
@@ -160,3 +187,5 @@ done:
  printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d)\n", error, enabled, lite);
  return error;
 }
+
+#include "FuxiHwdt.inc.c"
