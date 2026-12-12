@@ -218,52 +218,6 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v2
-      # These six userspace builders are what actually costs time in this step: each
-      # compiles its own tree and only the packaged result is consumed afterwards.
-      # One cache per component, keyed on that component's script plus the tree it
-      # reads, so editing package/ sources does not invalidate them.
-      - name: restore audio hal cache
-        id: audio-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-audio
-          key: fuxi-audio-hal-${{ hashFiles('UniXNU-fuxi/scripts/build-audio-hal.py', 'UniXNU-fuxi/hal/**', 'UniXNU/scripts/build-sheng-audio-hal.py') }}
-      - name: restore camera hal cache
-        id: camera-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-camera
-          key: fuxi-camera-hal-${{ hashFiles('UniXNU-fuxi/scripts/build-camera-hal.py') }}
-      - name: restore bluetooth userspace cache
-        id: bt-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-bluetooth
-          key: fuxi-bt-userspace-${{ hashFiles('UniXNU-fuxi/scripts/build-bluetooth-userspace.py') }}
-      - name: restore appleid userspace cache
-        id: appleid-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-appleid
-          key: fuxi-appleid-userspace-${{ hashFiles('UniXNU-fuxi/scripts/build-appleid-userspace.py', 'UniXNU-fuxi/package/FuxiAppleID.mm', 'UniXNU-fuxi/package/fuxi-fpengine.mm') }}
-      - name: restore wifi userspace cache
-        id: wifiuser-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-wifi
-          key: fuxi-wifi-userspace-${{ hashFiles('UniXNU-fuxi/scripts/build-wifi-userspace.py') }}
-      - name: restore appsync cache
-        id: appsync-cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/fuxi-appsync
-          key: fuxi-appsync-build-${{ hashFiles('UniXNU-fuxi/scripts/build-appsync.py') }}
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
