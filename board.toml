@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi", "QcaBluetooth"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -34,6 +34,7 @@ archives = [
   "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-usb-debug.py",
   "device:scripts/build-fuxi-touch-hid-27.py",
+  "device:scripts/build-fuxi-usb-27.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -101,7 +102,7 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 180
+size_mib = 185
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
@@ -154,11 +155,13 @@ kernel_args = [
   "use_contiguous_hint=0",
   "kt_fixed_zones=120",
   "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "armcpu-edge=1",
+  "edge-prime-cpu=7",
   "jetsam-min-mb=128",
   "native-source-storage=1",
   "native-ufs-root=1",
@@ -176,10 +179,11 @@ kernel_args = [
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=3",
   "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  "vsync=120",
-  "vsync-fixed=1",
+  "vsync=60",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
@@ -198,64 +202,16 @@ kernel_args = [
   "offline-hid-home=1",
   "buttons=1",
   "backlight=1",
-  "adsp=2",
   "wifi=5",
-  "wifi-aj=1",
-  "bluetooth=1",
   "touch-hid=1",
-  "ca-triple-buffer=1",
-  "audio=5",
   "thermal=1",
+  # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
   "cpufreq=4",
   "cpufreq-boost=1",
+  "bluetooth=1",
   "appsync=1",
-  "sheng-ipa-fw=1",
-  "sheng-ipa-hw=1",
-  "fuxi-ipa-smp2p=1",
-  "fuxi-ipa-hs=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
-
-#
-# AppSync: install third-party IPAs at runtime.
-#
-# [payload.runtime] switches packaging from payload.py to runtime.py, which runs
-# scripts/build-boot-runtime.py to build the GPU addon, the trust bundle and the AppSync
-# adapter (scripts/appsync/build.py: AppSync.m, Signing.m, Procursus ldid). The kernel side
-# is sheng-appsync-runtime.patch (mounts /private/var/ngpu/appsync/* over /usr/lib,
-# /usr/libexec, MobileInstallationHelperService.xpc and SpringBoard) plus
-# sheng-appsync-user-trust.patch (ubc_cs_blob_add registers validated user CDHashes in the
-# engineering trust cache). appsync=1 enables both; appsync=0 disables them.
-# Install on device with: /usr/libexec/unixnu-appinst /path/on/device/Example.ipa
-[payload.runtime]
-tool = "scripts/build-boot-runtime.py"
-target = "ios27"
-build = "24A446"
-trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
-appsync = true
-# build-boot-runtime.py carries unchanged Apple bundles into the addon so the
-# audio server can still list them after our overlay hides its plug-in
-# directory. Those bundles keep Apple's own signature, which codesign --strict
-# on a current host calls "obsolete (custom omit rules)", so they must be
-# recorded as system bundles and skip the strict verify. Without this the
-# package step dies at verified_cdhash(BTAudioHALPlugin).
-audio_system_plugins = ["BTAudioHALPlugin.driver"]
-
-
-#
-# Dual boot: a menu entry that hands control back to Android.
-#
-# The entry loads BootAndroidApp from the firmware volume by GUID (same GUID
-# as mi8-dualboot-lab's Reboot2PayloadApp, ported to write the standard AOSP
-# BCB instead of a private RAM magic), which sets misc's command field to
-# "bootonce-boot_a" and warm-resets. The stock ABL then loads boot_a once;
-# the next ordinary reboot returns to the default slot.
-#
-# Remove this section to get a single-entry (iOS only) menu back.
-#
-[payload.android]
-title = "Android"
-efi_fv_guid = "801a189c-e4a4-4195-85c2-64c5450a15ee"
 
 [package]
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
@@ -277,13 +233,6 @@ confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"
 confirm_args = ["data-reset=1", "data-reset=2"]
 
 [payload.adt]
-[payload.adt.root.string]
-"serial-number" = "HPXHP9DMWR"
-"mlb-serial-number" = "HPX244600QXFUXI17"
-"model-number" = "MG6X4"
-"region-info" = "CH/A"
-"regulatory-model-number" = "A3521"
-
 # Supply the board's identity seed through --unique-chip-id.
 unique_chip_id = "required"
 owned_memory_size = 0x200000000
@@ -298,6 +247,13 @@ persistent_data = true
 first_lba = 87630592
 last_lba = 124331002
 lba_bytes = 4096
+
+[adt.root.string]
+"serial-number" = "LQPF2FPNR6"
+"mlb-serial-number" = "HPX244600QXFUXI17"
+"model-number" = "MG484"
+"region-info" = "LL/A"
+"regulatory-model-number" = "A3258"
 
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
@@ -318,9 +274,14 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
-# Match 1080x2400 @3x (360x800 pt) closely with iPhone 375x812 @3x (2436) layout geometry
-# instead of V57AP's 402x874 (2622), keeping 1:1 native pixel scanout without cramped widgets/SpringBoard.
-"artwork-device-subtype" = 2436
+# Match real iPhone 17 V57AP native 1206x2622 @3x (402x874 pt, subtype 2622) so FrontBoard/UIKit
+# runs all third-party apps full-screen without Classic Mode letterboxing; SM8550 DPU VIG0 QSEED4
+# hardware-downscales 1206x2622 -> 1080x2400 at zero CPU/GPU overhead.
+"artwork-device-subtype" = 2622
+# Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
+# Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
+"ui-reachability" = 1
+"ui-pip" = 1
 
 [adt.buttons.string]
 compatible = "buttons"
