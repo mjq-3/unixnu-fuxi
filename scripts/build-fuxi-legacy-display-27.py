@@ -863,7 +863,7 @@ cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
-adreno_stubs = '' if native_adreno else '''
+adreno_stubs = '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
