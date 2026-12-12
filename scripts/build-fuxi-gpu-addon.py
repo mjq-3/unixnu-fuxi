@@ -5,6 +5,7 @@ Reuses UniXNU/scripts/build-boot-runtime.py's exact plugin build, addon packagin
 CDHash verification without requiring a decrypted OS DMG mount.
 """
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -1109,9 +1110,18 @@ def main():
     camera_report = None
     system_bundles = ()
     system_executables = {}
-    with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
-        work = Path(td)
-        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
+    # CI caches the six userspace trees built below, so the scratch directory is
+    # overridable: FUXI_ADDON_WORKDIR points at a persistent path that survives the
+    # run, and everything is rebuilt inside it as usual. Unset (the default) keeps the
+    # original behaviour of a TemporaryDirectory removed on exit.
+    _persistent_work = os.environ.get('FUXI_ADDON_WORKDIR')
+    if _persistent_work:
+        Path(_persistent_work).expanduser().mkdir(parents=True, exist_ok=True)
+        _work_cm = contextlib.nullcontext(str(Path(_persistent_work).expanduser()))
+    else:
+        _work_cm = tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent)
+    with _work_cm as td:
+        work = Path(td)        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
         need_appsync = args.target != 'macos27' and args.appsync
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
