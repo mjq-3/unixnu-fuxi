@@ -2,9 +2,9 @@ Scope kern.hv_vmm_present per process with boot-arg vmm-hide (fuxi iOS 27).
 
 AMFI reads /defaults/vmm-present directly from the device tree, whereas userspace
 daemons read kern.hv_vmm_present through sysctl_vmm_present(). Returning 0 for
-Apple ID / FairPlay daemons (default: adid,fairplayd,fairplayd.H2,fairplaydeviceidentityd,akd,
-overridable via boot-arg vmm-hide=...) lets them take physical FairPlayIOKit and
-Anisette paths without disturbing AMFI or other services.
+Apple ID / FairPlay / Preferences / audiomxd processes (overridable via boot-arg
+vmm-hide=...) lets them take physical-device paths without disturbing AMFI or
+backboardd.
 
 diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
 index fb0b67c..aeae540 100644
@@ -28,7 +28,7 @@ index fb0b67c..aeae540 100644
  
 +extern const char *proc_best_name(proc_t p);
 +volatile uint32_t native_vmm_hide_hits = 0;
-+static const char native_vmm_hide_default[] = "adid,fairplayd,fairplayd.H2,fairplaydeviceidentityd,akd,absd,Preferences,AppStore,appstored,itunesstored,storekitd,amsaccountsd,appleaccountd";
++static const char native_vmm_hide_default[] = "adid,fairplayd,fairplayd.H2,fairplaydeviceidentityd,akd,absd,Preferences,AppStore,appstored,itunesstored,storekitd,amsaccountsd,appleaccountd,audiomxd,hapticd,mediaplaybackd,mediaserverd,AudioConverterService,cameracaptured";
 +
 +static bool
 +native_vmm_present_hidden_in_list(const char *list, const char *pname)
