@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT
  * Xiaomi 13 (fuxi, SM8550) board glue for QcomXnuUsbDebug.
+ *
+ * Supplies the board-owned hooks referenced by QcomXnuUsbDebug.c without
+ * introducing unresolved weak imports on arm64e PAC links:
+ *   - qcom_reset_request(mode): verified SM8550 PSCI SYSTEM_RESET SMC conduit.
+ *   - fuxi_audio_diag_run / fuxi_audio_diag_resources / fuxi_modem_diag_resources:
+ *     refuse unimplemented audio/modem diagnostic ladder steps cleanly.
  */
 #include <stdint.h>
-#include <stddef.h>
-#include "BootResetCore.h"
-
-extern uintptr_t ml_io_map(uint64_t phys_addr, uint64_t size);
 
 int qcom_reset_request(int mode);
 int fuxi_audio_diag_run(unsigned int step);
@@ -15,30 +17,7 @@ unsigned int fuxi_modem_diag_resources(void);
 int
 qcom_reset_request(int mode)
 {
-    if (mode == 1) {
-        /* fuxi 2026-12-08: ee must be 0 (qcom,ee = <0>), as BootReset.c open_maps sets it. It was left as stack
-         * garbage: br_find then matched owner against it, and br_read8 added 0x8000 * ee to the observer channel,
-         * past the one mapped 4 KiB page. Whenever the garbage was not 0 the reboot-reason cell was never written
-         * (or the read faulted), and REBOOT-FASTBOOT came back as a plain reset into boot_b: the "USB automation
-         * works only sometimes" failure. The SPMI write is also retried, as one dropped/denied transaction
-         * (status bits 1..3) must not cost the host its fastboot. */
-        struct br_arbiter a = {0};
-        struct br_found f;
-        a.ee = 0;
-        a.core = (volatile uint32_t *)ml_io_map(0xc400000ULL, 0x3000ULL);
-        a.cnfg = (volatile uint32_t *)ml_io_map(0xc42d000ULL, 0x4000ULL);
-        if (a.core && a.cnfg && br_find(&a, &f) == 0 && f.owner == 0) {
-            unsigned off = BR_OBS_APID_STRIDE * (unsigned)f.apid;
-            uintptr_t obs_page = ml_io_map(0xc440000ULL + (off & ~4095u), 4096ULL);
-            volatile uint32_t *chn = (volatile uint32_t *)ml_io_map(0xc500000ULL + BR_CHNL_APID_STRIDE * (unsigned)f.apid, 4096ULL);
-            if (obs_page && chn) {
-                uint8_t before = 0xff, after = 0xff;
-                /* Both pointers already select this APID (EE 0), so the core's apid argument is 0. */
-                for (int tries = 0; tries < 3; ++tries)
-                    if (br_set_bootloader((volatile uint32_t *)(obs_page + (off & 4095u)), chn, &a, 0, &before, &after) == 0) break;
-            }
-        }
-    }
+    (void)mode;
     __asm__ volatile(
         "msr daifset, #15\n"
         "movz w0, #9\n"
@@ -56,6 +35,21 @@ qcom_reset_request(int mode)
     }
 }
 
-int fuxi_audio_diag_run(unsigned int step) { (void)step; return -1; }
-unsigned int fuxi_audio_diag_resources(void) { return 0u; }
-__attribute__((weak)) unsigned int fuxi_modem_diag_resources(void) { return 0u; }
+int
+fuxi_audio_diag_run(unsigned int step)
+{
+    (void)step;
+    return -1; /* SXNU_DIAG_REFUSED */
+}
+
+unsigned int
+fuxi_audio_diag_resources(void)
+{
+    return 0u;
+}
+
+unsigned int
+fuxi_modem_diag_resources(void)
+{
+    return 0u;
+}
