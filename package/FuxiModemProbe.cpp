@@ -46,6 +46,7 @@ extern "C" void fuxi_coachz_static_init(void) __asm__("__GLOBAL__sub_I_coachz_ba
 #include "FuxiModemTftp.h"
 #include "FuxiAdspFirmware.h"
 #include "QcomMdt.h"
+#include "SmmuBypass.h"
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "FuxiRpmhCorner.h"
@@ -293,6 +294,10 @@ struct Owner {
     bool smem_ready, smem_locked, ipcc_ready, rsc_ready, glink_started, glink_up, fatal, handover;
     /* The modem's SMP2P entries are dumped once, when they first arrive. */
     bool smp2p_dumped;
+    /* Zeroed storage, no constructor: ipa_smp2p_on says the entry exists. */
+    bool ipa_smp2p_on, ipa_smp2p_seen;
+    int ipa_smp2p_out;
+    uint32_t ipa_smp2p_in_last;
     /* Whether the modem's crash reason has already been read, so it is read once and not every second. */
     bool crash_reason_read;
     bool modem_reset, dtb_reset;
@@ -399,6 +404,33 @@ void cleanToPoc(const void *start, size_t length)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* fuxi 2026-12-08: copies and clears for write-combined windows (the low metadata window, the carveouts),
+ * ported from AdspProbe.cpp (Stage 3H d243a19 wc-copy, round 21 zero). On iOS 27 memcpy into such a mapping
+ * hangs the thread (the ADSP load stopped at "first read OK, memcpy"; Stage 7 v2's modem thread stopped in
+ * buildMetadata the same way), and bzero uses DC ZVA, which a device/write-combine mapping does not take. */
+void wcCopy(volatile uint8_t *to, const uint8_t *from, size_t length)
+{
+    volatile uint8_t *dst8 = to;
+    const uint8_t *src8 = from;
+    size_t rem = length;
+    while (rem && ((reinterpret_cast<uintptr_t>(dst8) & 7u) || (reinterpret_cast<uintptr_t>(src8) & 7u))) { *dst8++ = *src8++; --rem; }
+    volatile uint64_t *dst64 = reinterpret_cast<volatile uint64_t *>(dst8);
+    const uint64_t *src64 = reinterpret_cast<const uint64_t *>(src8);
+    while (rem >= 8) { *dst64++ = *src64++; rem -= 8; }
+    dst8 = reinterpret_cast<volatile uint8_t *>(dst64);
+    src8 = reinterpret_cast<const uint8_t *>(src64);
+    while (rem--) *dst8++ = *src8++;
+}
+
+void wcZero(volatile uint8_t *to, uint64_t length)
+{
+    volatile uint8_t *z = to;
+    uint64_t left = length;
+    for (; left && (reinterpret_cast<uintptr_t>(z) & 7); --left) *z++ = 0;
+    for (; left >= 8; left -= 8, z += 8) *reinterpret_cast<volatile uint64_t *>(z) = 0;
+    for (; left; --left) *z++ = 0;
+}
+
 /* ---- windows and registers ---- */
 
 bool mapWindow(Window &window, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache)
@@ -483,8 +515,32 @@ void readCrashReason()
     uint32_t size = 0;
     volatile uint8_t *data = item(421, &size);
     if (!data) {
+        /* 12-11: Linux asks with QCOM_SMEM_HOST_ANY, which also searches the global partition; on fuxi the
+           item is not in the apps-modem partition (cc14-cc18 printed "not there" after every fatal). */
+        QcomSmemPartition global = {};
+        uint32_t at = 0, bytes = 0;
+        if (!qcom_smem_partition(&gOwner.smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) &&
+            !qcom_smem_find(&gOwner.smem, &global, 421, &at, &bytes)) {
+            data = gOwner.smem_window.va + at;
+            size = bytes;
+            printf("FUXI_MODEM: the modem's crash reason item is in the global partition\n");
+        }
+    }
+    if (!data) {
         printf("FUXI_MODEM: the modem's crash reason item is not there\n");
         return;
+    }
+    /* The reason is text on Qualcomm modems (Linux qcom_q6v5 prints it with %s): print it as text too. */
+    {
+        char text[161];
+        uint32_t k = 0;
+        for (; k < size && k < 160u; ++k) {
+            const uint8_t c = data[k];
+            if (!c) break;
+            text[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+        }
+        text[k] = 0;
+        printf("FUXI_MODEM: the modem's crash reason text: %s\n", text);
     }
     printf("FUXI_MODEM: the modem's crash reason item is %u bytes:", size);
     for (uint32_t i = 0; i < size && i < 64; ++i) printf(" %02x", data[i]);
@@ -863,11 +919,11 @@ int loadSegments(Image &image, uint64_t base, uint64_t region_size)
                 rc = -5;
                 break;
             }
-            memcpy(to + done, bounce, chunk);
+            wcCopy(to + done, bounce, chunk);
             done += chunk;
         }
         if (!rc && segment.memory_size > segment.file_size)
-            bzero(to + segment.file_size, static_cast<size_t>(segment.memory_size - segment.file_size));
+            wcZero(to + segment.file_size, segment.memory_size - segment.file_size);
         if (!rc) ++gOwner.loaded_segments;
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1142,6 +1198,16 @@ void serviceSmp2p()
     }
     uint32_t value = 0, changed = 0;
     if (qcom_smp2p_service(&gOwner.smp2p, "slave-kernel", &value, &changed)) kickSmp2p();
+    if (gOwner.ipa_smp2p_on && gOwner.smp2p.in) {
+        /* The modem's side of the IPA pair: bit 0 clock query, bit 1 setup ready (ipa_smp2p.c). Logged when it moves. */
+        const int in = qcom_smp2p_find_in(&gOwner.smp2p, "ipa");
+        const uint32_t now = in >= 0 ? qcom_smp2p_in_value(&gOwner.smp2p, in) : 0xffffffffu;
+        if (!gOwner.ipa_smp2p_seen || now != gOwner.ipa_smp2p_in_last) {
+            gOwner.ipa_smp2p_seen = true;
+            printf("FUXI_MODEM: the modem's ipa smp2p entry %d is 0x%x\n", in, now);
+            gOwner.ipa_smp2p_in_last = now;
+        }
+    }
     gOwner.smp2p_ready = value;
     /* The modem's fatal bit is bit 0 and its ready bit is bit 1, the same numbering the ADSP uses on the same
      * kind of SMP2P pair. */
@@ -1437,6 +1503,38 @@ int stepPasStart()
  * names neither modem-init nor qcom,gsi-loader (ipa_main.c:737-741), and its probe returned -2 when the file was
  * missing (docs/目标-M5.md:404); and the region the images land in is all zeros on this board today, which is how
  * the absence of that load was visible at all. */
+/* 12-11: the IPA's two streams in the apps SMMU, put in pass-through before the IPA is let out of reset.
+ * cc25 released the IPA without them and the whole AP stopped about 6 s later with no output. Linux sm8550.dtsi,
+ * ipa@3f40000: iommus = <&apps_smmu 0x4a0 0x0>, <&apps_smmu 0x4a2 0x0>; xigua (XiguaMpssBoot.cpp) maps the
+ * streams before ipa_boot_start. The bypass bank and the order are the ones the audio, touch and Bluetooth
+ * drivers already use on this board (SmmuBypass.h). */
+uint32_t ipaSmmuRd(void *ctx, unsigned o) {return *reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(ctx) + o);}
+void ipaSmmuWr(void *ctx, unsigned o, uint32_t v)
+{
+    *reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(ctx) + o) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+int ipaSmmuBypass()
+{
+    static const uint16_t streams[] = {0x4a0, 0x4a2};
+    Window smmu = {};
+    if (!mapWindow(smmu, 0x15000000ULL, 0xd0000ULL)) {
+        printf("FUXI_MODEM: the ipa smmu window did not map\n");
+        return -12;
+    }
+    struct smmu_io io = {const_cast<uint8_t *>(smmu.va), ipaSmmuRd, ipaSmmuWr};
+    int failed = 0;
+    for (unsigned i = 0; i < sizeof streams / sizeof streams[0]; ++i) {
+        struct smmu_plan plan = smmu_plan_bypass(&io, streams[i], 0x80000000ULL, 0x80000000ULL);
+        const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, streams[i]);
+        printf("FUXI_MODEM: the ipa stream 0x%x: %s (slot %u bank %u reuse %d)\n", streams[i], e ? e : "pass-through",
+               plan.slot, plan.bank, plan.reuse);
+        if (e) failed++;
+    }
+    unmapWindow(smmu);
+    return failed ? -5 : 0;
+}
+
 int stepIpaFirmware()
 {
     const uint32_t pas = fuxi_modem_pas_id(FuxiModemPasImageIpa);
@@ -1458,6 +1556,14 @@ int stepIpaFirmware()
     if (rc) {
         printf("FUXI_MODEM: the ipa firmware was refused (%d)\n", rc);
         return rc;
+    }
+    {
+        uint32_t smmu = 1;
+        (void)PE_parse_boot_argn("sheng-ipa-smmu", &smmu, sizeof smmu);
+        if (smmu && ipaSmmuBypass()) {
+            printf("FUXI_MODEM: the ipa is kept in reset: its streams are not in pass-through\n");
+            return -5;
+        }
     }
     printf("FUXI_MODEM: step: the ipa's reset\n");
     const ScmResult reset = secureCall(fuxi_modem_pas_command(fuxi_modem_pas_reset_step),
@@ -1570,6 +1676,115 @@ int stepQmpLoadState()
     return 0;
 }
 
+/* 12-11: the AP's side of the IPA local memory, as Linux leaves it before the modem's handshake (drivers/net/ipa).
+ * cc29/cc30: a well-formed INIT_MODEM_DRIVER (0x21) was never answered and the modem hit its watchdog a few seconds
+ * after it registered. Mainline reads the IPA right after its clock and interconnects (no power domain on
+ * sm8550.dtsi ipa@3f40000); the AOSS ipa_pc message is sent only once the IPA's microcontroller reports
+ * INIT_COMPLETED (ipa_uc.c, ipa_uc_response_hdlr), so it is not sent here.
+ *   ipa_mem_config: SHARED_MEM_SIZE (ipa_reg-v5.5.c 0x5c: MEM_SIZE 15:0, MEM_BADDR 31:16, units of 8 bytes), then
+ *     two 0xdeadbeef canaries just below every region whose canary_count is 2 (ipa_data-v5.5.c, all 15 of them).
+ *   ipa_mem_setup: the modem and AP header tables (HDR_INIT_LOCAL over MODEM_HEADER + AP_HEADER), MODEM_PROC_CTX,
+ *     AP_PROC_CTX and MODEM zeroed -- mainline does it with IPA immediate commands, this side has no command channel
+ *     and writes the zeros itself -- and LOCAL_PKT_PROC_CNTXT (0x478, IPA_BASE_ADDR 17:0) = mem_offset + MODEM_PROC_CTX.
+ * Also printed: COMP_CFG (0x48) and GSI_STATUS (gsi_reg-v5.0.c 0x25000 + 0x12000 * EE, EE 0). sheng-ipa-hw=1. */
+int stepIpaHw()
+{
+    uint32_t want = 0;
+    if (!PE_parse_boot_argn("sheng-ipa-hw", &want, sizeof want) || !want) return 0;
+    printf("FUXI_MODEM: step: the ipa's local memory\n");
+    Window reg = {}, gsi = {}, shared = {};
+    if (!mapWindow(reg, 0x03f40000ULL, 0x10000ULL) || !mapWindow(gsi, 0x03e04000ULL, 0xfc000ULL) ||
+        !mapWindow(shared, 0x03f50000ULL, 0x5000ULL)) {
+        printf("FUXI_MODEM: the ipa windows did not map\n");
+        unmapWindow(reg); unmapWindow(gsi); unmapWindow(shared);
+        return -12;
+    }
+    /* Printed one at a time, so the last line names the read that stalls if one does. */
+    printf("FUXI_MODEM: the ipa reads SHARED_MEM_SIZE\n");
+    const uint32_t smem = rd(reg, 0x5c);
+    const uint32_t mem_offset = 8u * (smem >> 16), mem_size = 8u * (smem & 0xffffu);
+    printf("FUXI_MODEM: the ipa SHARED_MEM_SIZE is %08x (offset %u, size %u)\n", smem, mem_offset, mem_size);
+    printf("FUXI_MODEM: the ipa COMP_CFG is %08x\n", rd(reg, 0x48));
+    printf("FUXI_MODEM: the gsi GSI_STATUS is %08x\n", rd(gsi, 0x25000));
+    /* The microcontroller's shared area (UC_SHARED, ipa_data-v5.5.c offset 0x1000; layout ipa_uc.c struct
+       ipa_uc_mem_area: response at +0x0c, IPA_UC_RESPONSE_INIT_COMPLETED 1; hw_state +0x20). Read only: it says
+       whether the microcontroller is up, which mainline waits for before INIT_COMPLETE (0x22). */
+    printf("FUXI_MODEM: the ipa uc area:");
+    for (unsigned w = 0; w < 10; ++w) printf(" %08x", rd(shared, 0x1000u + 4u * w));
+    printf("\n");
+    if (smem == 0 || smem == 0xffffffffu || mem_offset + 0x4fe8u > 0x5000u) {
+        printf("FUXI_MODEM: the ipa local memory is left alone: SHARED_MEM_SIZE does not read sane\n");
+        unmapWindow(reg); unmapWindow(gsi); unmapWindow(shared);
+        return -5;
+    }
+    /* ipa_config's register part for v5.5, in mainline's order (ipa_main.c ipa_hardware_config, then
+       ipa_resource.c ipa_resource_config; values from ipa_reg-v5.5.c and ipa_data-v5.5.c):
+       - _bcr, _tx, _clkon and _hashing return early on v4.5+;
+       - _comp: COMP_CFG |= GSI_MULTI_INORDER_RD_DIS (bit 7) | GSI_MULTI_INORDER_WR_DIS (bit 8);
+       - _qsb: QSB_MAX_WRITES 0; QSB_MAX_READS 0x80 (mainline's second "val =" keeps only GEN_QMB_1_MAX_READS 8,
+         copied as it is);
+       - ipa_qtime_config: XO_CLK_DIV 0, QTIME_TIMESTAMP_CFG TAG 14 | NAT 24, PULSE_GRAN 100 us / 1 ms / 10 ms /
+         10 ms (ipa_reg.h enum ipa_pulse_gran: 3, 4, 5, 5), XO_CLK_DIV 191 then | DIV_ENABLE;
+       - ipa_hardware_dcd_config: IDLE_INDICATION_CFG debounce 256;
+       - resources: SRC_RSRC_GRP_xx 0x500 + 0x20 * type, DST 0x600 + 0x20 * type, X min 5:0 max 13:8,
+         Y min 21:16 max 29:24, every group below the group count written (6 source, 7 destination). */
+    {
+        wr(reg, 0x48, rd(reg, 0x48) | (1u << 7) | (1u << 8));
+        wr(reg, 0x70, 0);
+        wr(reg, 0x74, 0x80);
+        wr(reg, 0x4b0, 0);
+        wr(reg, 0x4ac, (14u << 8) | (24u << 16));
+        wr(reg, 0x4b4, 3u | (4u << 3) | (5u << 6) | (5u << 9));
+        wr(reg, 0x4b0, 191u);
+        wr(reg, 0x4b0, 191u | (1u << 31));
+        wr(reg, 0x4a8, 256u);
+        auto lim = [](uint32_t xmin, uint32_t xmax, uint32_t ymin, uint32_t ymax) {
+            return xmin | (xmax << 8) | (ymin << 16) | (ymax << 24);
+        };
+        static const uint32_t src[5][3][4] = {
+            {{3, 9, 4, 10}, {0, 0, 0, 0}, {1, 63, 0, 63}},   /* PKT_CONTEXTS */
+            {{9, 9, 12, 12}, {0, 0, 0, 0}, {10, 10, 0, 0}},  /* DESCRIPTOR_LISTS */
+            {{9, 9, 24, 24}, {0, 0, 0, 0}, {20, 20, 0, 0}},  /* DESCRIPTOR_BUFF */
+            {{0, 63, 0, 63}, {0, 0, 0, 0}, {1, 63, 0, 63}},  /* HPS_DMARS */
+            {{22, 22, 16, 16}, {0, 0, 0, 0}, {16, 16, 0, 0}} /* ACK_ENTRIES */
+        };
+        for (unsigned t = 0; t < 5; ++t)
+            for (unsigned g = 0; g < 3; ++g)
+                wr(reg, 0x500 + 0x20 * t + 4 * g, lim(src[t][g][0], src[t][g][1], src[t][g][2], src[t][g][3]));
+        static const uint32_t dst[3][4][4] = {
+            {{6, 6, 5, 5}, {0, 0, 0, 0}, {0, 0, 0, 0}, {39, 39, 0, 0}},  /* DATA_SECTORS */
+            {{0, 3, 0, 3}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},    /* DPS_DMARS */
+            {{0, 63, 0, 63}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}   /* ULSO_SEGMENTS */
+        };
+        for (unsigned t = 0; t < 3; ++t)
+            for (unsigned g = 0; g < 4; ++g)
+                wr(reg, 0x600 + 0x20 * t + 4 * g, lim(dst[t][g][0], dst[t][g][1], dst[t][g][2], dst[t][g][3]));
+        __asm__ volatile("dsb sy" ::: "memory");
+        printf("FUXI_MODEM: the ipa hardware config is written: COMP_CFG %08x QSB_MAX_READS %08x PULSE_GRAN %08x "
+               "XO_DIV %08x SRC0 %08x DST0 %08x\n", rd(reg, 0x48), rd(reg, 0x74), rd(reg, 0x4b4), rd(reg, 0x4b0),
+               rd(reg, 0x500), rd(reg, 0x600));
+    }
+    /* ipa_mem_setup's zeroing: {offset, bytes}. HDR_INIT_LOCAL covers MODEM_HEADER and AP_HEADER together. */
+    static const uint16_t zeroed[][2] = {{0x1708, 0x0240 + 0x01e0}, {0x1b40, 0x0b20}, {0x2660, 0x0200}, {0x3898, 0x0d48}};
+    for (const auto &z : zeroed)
+        for (uint32_t at = 0; at < z[1]; at += 4) wr(shared, mem_offset + z[0] + at, 0);
+    /* ipa_mem_config's canaries: every canary_count 2 region of ipa_data-v5.5.c. */
+    static const uint16_t canaried[] = {0x1288, 0x1308, 0x1388, 0x1408, 0x1488, 0x1528, 0x15c8, 0x1668, 0x1708,
+                                        0x1b40, 0x2868, 0x29b8, 0x2cd0, 0x3898, 0x4ee8};
+    for (uint16_t at : canaried) {
+        wr(shared, mem_offset + at - 4u, 0xdeadbeefu);
+        wr(shared, mem_offset + at - 8u, 0xdeadbeefu);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr(reg, 0x478, (mem_offset + 0x1b40u) & 0x3ffffu);
+    __asm__ volatile("dsb sy" ::: "memory");
+    printf("FUXI_MODEM: the ipa local memory is set up at offset %u: 4 regions zeroed, %u canary pairs, "
+           "LOCAL_PKT_PROC_CNTXT %08x\n", mem_offset, static_cast<unsigned>(sizeof canaried / sizeof canaried[0]),
+           rd(reg, 0x478));
+    unmapWindow(reg); unmapWindow(gsi); unmapWindow(shared);
+    return 0;
+}
+
 /* The modem's SMP2P pair: the AP writes the outbound item and reads the modem's inbound one. */
 int stepSmp2p()
 {
@@ -1579,6 +1794,20 @@ int stepSmp2p()
     if (!out) return -2;
     qcom_smp2p_init_out(&gOwner.smp2p, reinterpret_cast<volatile uint32_t *>(out), 0, kModemPid);
     if (qcom_smp2p_add_entry(&gOwner.smp2p, "master-kernel") < 0) return -22;
+    /* 12-11: the IPA's SMP2P pair (Linux sm8550.dtsi smp2p-modem: ipa-ap-to-modem and ipa-modem-to-ap, both entry
+       "ipa"; ipa_smp2p.c). The AP answers the modem's clock query with bit 0 "clock enabled valid" and bit 1 "clock
+       enabled". cc29: a well-formed INIT_MODEM_DRIVER (0x21) was never answered; the AP never had this entry. The
+       IPA clock is voted on before this step, so both bits are set up front. fuxi-ipa-smp2p=1 turns it on. */
+    {
+        uint32_t want = 0;
+        if (PE_parse_boot_argn("fuxi-ipa-smp2p", &want, sizeof want) && want) {
+            const int ipa = qcom_smp2p_add_entry(&gOwner.smp2p, "ipa");
+            if (ipa >= 0) qcom_smp2p_update(&gOwner.smp2p, ipa, 0x3u, 0x3u);
+            gOwner.ipa_smp2p_out = ipa;
+            gOwner.ipa_smp2p_on = ipa >= 0;
+            printf("FUXI_MODEM: the ipa smp2p entry is %d, clock enabled and valid\n", ipa);
+        }
+    }
     return 0;
 }
 
@@ -1729,6 +1958,16 @@ void serviceLink()
             printf("FUXI_MODEM: %u s: the link is %s, QRTR tx %u rx %u, servers %u, glink irqs %u\n", second,
                    status.ready ? "up" : "down", status.tx_packets, status.rx_packets,
                    status.qrtr_servers, gOwner.glink_irqs);
+            /* 12-12: after bring-up the detail below goes out every 30 s (fuxi-modem-report-every=N overrides; 1 is
+               the old every-second report). With the modem up it was about 15 lines a second on the serial console,
+               more than half of a five-minute log; the heartbeat above and the status line stay every second. */
+            static unsigned report_every = 0;
+            if (!report_every) {
+                unsigned arg = 0;
+                report_every = PE_parse_boot_argn("fuxi-modem-report-every", &arg, sizeof arg) && arg ? arg : 30;
+            }
+            const bool detail = second <= 90 || !(second % report_every);
+            if (detail)
             printf("FUXI_MODEM: %u s: glink rx %u tx %u data %u dropped %u unknown %u, fifo %u bytes, "
                    "channel up %u remote %u sent %u acked %u, our intents %u, their intents %u of which %u are held, "
                    "no room %u, too small %u, asked %u, done %u\n",
@@ -1740,6 +1979,7 @@ void serviceLink()
                    status.glink_rx_done);
             /* The name service's state: the modem's node id, and whether the answer to its HELLO is still
              * owed. If the answer never lands, the modem never announces its services. */
+            if (detail)
             printf("FUXI_MODEM: %u s: qrtr rx %u bad %u, hello got %u, reply owed %u to node %u port %u, "
                    "their node %u known %u, hello dropped %u\n",
                    second, status.qrtr_rx, status.qrtr_malformed, status.qrtr_hello_received,
@@ -1749,6 +1989,7 @@ void serviceLink()
              * RESUME_TX. A pending count that sits at the high watermark says the link is waiting for one.
              * The count is the sum over the destinations, and the number of them is beside it: a table that is
              * filling up is what stops the answers from going out. */
+            if (detail)
             printf("FUXI_MODEM: %u s: the qrtr flow has %u packets pending over %u destination(s), %u resumes sent, %u received\n",
                    second, status.qrtr_tx_pending, status.qrtr_tx_flows, status.qrtr_resumes_sent, status.qrtr_resumes_received);
             /* The modem's own state over SMP2P. The fatal bit says the modem died rather than stopped
@@ -1756,22 +1997,26 @@ void serviceLink()
                and a modem that is out of credit. */
             printf("FUXI_MODEM: %u s: the modem's status is ready %u, fatal %u, handover %u\n", second,
                    gOwner.smp2p_ready, gOwner.fatal, gOwner.handover);
-            if (status.last_unknown[0]) printf("FUXI_MODEM: %u s: the last unknown channel name is %s\n",
+            if (detail && status.last_unknown[0]) printf("FUXI_MODEM: %u s: the last unknown channel name is %s\n",
                                                 second, status.last_unknown);
             /* The service lookups that went out. The modem only publishes the services it is asked about, so a
              * lookup count of 0 with a live link means the modem's list was never asked for. */
+            if (detail)
             printf("FUXI_MODEM: %u s: the service lookups sent %u\n", second, status.qrtr_lookups);
             /* The lookups the modem answered. A lookup it did not answer is not counted, so this count says
              * whether the modem took the question at all. */
+            if (detail)
             printf("FUXI_MODEM: %u s: the service lookups answered %u\n", second, status.qrtr_lookups_answered);
             /* The service registry's locator: how often it was announced to the modem, and what the modem asked
              * of it. A request count that stays at zero says the modem never asked the locator. */
+            if (detail)
             printf("FUXI_MODEM: %u s: the locator was announced %u times, took %u requests, answered %u\n", second,
                    status.locator_announces, status.locator_requests, status.locator_answered);
             /* RMTFS: the same counts for the modem's remote file system, and what it moved through the
              * buffer. An open count of zero says the modem never asked for a file. */
             uint32_t rmtfs[7] = {};
             fuxi_rmtfs_counters(rmtfs, 7);
+            if (detail)
             printf("FUXI_MODEM: %u s: the rmtfs was announced %u times, took %u requests, answered %u; "
                    "opened %u closed %u, %u reads and %u writes of %u and %u sectors\n",
                    second, status.rmtfs_announces, status.rmtfs_requests, status.rmtfs_answered, rmtfs[0],
@@ -1781,6 +2026,7 @@ void serviceLink()
              * gate this service is behind. */
             uint32_t tftp[6] = {};
             fuxi_tftp_counters(tftp, 6);
+            if (detail)
             printf("FUXI_MODEM: %u s: the tftp was announced %u times, took %u requests and answered %u; "
                    "read %u times, %u bytes, refused %u and missing %u\n",
                    second, status.tftp_announces, status.tftp_requests, status.tftp_answered, tftp[2], tftp[3],
@@ -2246,7 +2492,7 @@ int pasPacked()
         /* The packed metadata goes to the secure world, in a buffer of its own. */
         if (allocDiagnosticMeta(blob, bytes)) {
             uint8_t *va = const_cast<uint8_t *>(blob.meta.va);
-            memcpy(va, packed, static_cast<size_t>(bytes));
+            wcCopy(va, packed, static_cast<size_t>(bytes));
             cleanToPoc(va, static_cast<size_t>(bytes));
             const uint64_t phys = blob.meta.phys;
             const uint32_t id = image ? 36u : fuxi_modem_pas_id(FuxiModemPasImageDtb);
@@ -2475,7 +2721,7 @@ int slotPas()
             continue;
         }
         uint8_t *target = const_cast<uint8_t *>(slot_image.meta.va);
-        memcpy(target, va, static_cast<size_t>(bytes));
+        wcCopy(target, va, static_cast<size_t>(bytes));
         cleanToPoc(target, static_cast<size_t>(bytes));
         const uint64_t phys = slot_image.meta.phys;
         const uint32_t id = fuxi_modem_pas_id(FuxiModemPasImageDtb);
@@ -2587,7 +2833,7 @@ int pasFixedFirst()
             const size_t chunk = segment.file_size - done < kImageChunk ? static_cast<size_t>(segment.file_size - done)
                                                                          : kImageChunk;
             if (fuxi_adsp_fw_read(blob.file, segment.file_offset + done, bounce, chunk)) break;
-            memcpy(to + done, bounce, chunk);
+            wcCopy(to + done, bounce, chunk);
             done += chunk;
         }
         written += segment.file_size;
@@ -2694,6 +2940,7 @@ void ownerThread(void *, wait_result_t)
     if (rc) goto failed;
     rc = stepQmpLoadState();
     if (rc) goto failed;
+    (void)stepIpaHw();   /* 12-11: sheng-ipa-hw=1 only; a failure leaves the modem path as it was */
     rc = stepPasStart();
     if (rc) goto failed;
     rc = waitReady();
