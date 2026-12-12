@@ -210,9 +210,12 @@ void post_link(bool up) {
 #endif
 }
 
-void post_link_down(bool involuntary, int reason) {
+void post_link_down(bool involuntary, int reason, int32_t rssi_dbm) {
   post_link(false);
-  link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
+  const int32_t rssi = rssi_dbm < 0 ? rssi_dbm : -95;
+  link_event ev{}; ev.down = 1; ev.rssi = rssi; ev.noise = static_cast<uint16_t>(-95);
+  ev.snr = wifi_proto_snr_from_rssi(rssi, -95);
+  ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
   post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
 }
@@ -225,8 +228,9 @@ void post_association_result(bool modern, int32_t result) {
   } else post_event(kEvAssocDone, nullptr, 0);
 }
 void post_link_metrics(int32_t rssi_dbm) {
-  link_event ev{}; ev.rssi = rssi_dbm; ev.noise = static_cast<uint16_t>(-95);
-  ev.snr = wifi_proto_snr_from_rssi(rssi_dbm, -95);
+  const int32_t rssi = rssi_dbm < 0 ? rssi_dbm : -60;
+  link_event ev{}; ev.rssi = rssi; ev.noise = static_cast<uint16_t>(-95);
+  ev.snr = wifi_proto_snr_from_rssi(rssi, -95);
   post_event(kEvLinkChanged, &ev, sizeof ev);
 }
 void update_if_baudrate(bool connected, uint32_t txRate100kbps, uint32_t activePhy) {
@@ -257,7 +261,7 @@ void execute_actions(const WifiActions &act) {
     }
   }
   if (act.bits & WIFI_ACT_POST_IF_LINK_DOWN) post_link(false);
-  if (act.bits & WIFI_ACT_POST_LINK_DOWN) post_link_down(act.link_down_involuntary, act.link_down_reason);
+  if (act.bits & WIFI_ACT_POST_LINK_DOWN) post_link_down(act.link_down_involuntary, act.link_down_reason, act.link_down_rssi_dbm);
   if (act.bits & WIFI_ACT_POST_LINK_UP) {
     post_link(true);
     post_event(kEvSsidChanged, nullptr, 0);
@@ -356,7 +360,8 @@ void on_connect_done(int result) {
   state_lock();
   const enum WifiRadioState radio = gSm.radio;
   const enum WifiLinkState link = gSm.link;
-  wifi_sm_on_connect_done(&gSm, code, snapshot.state == NW_STA_UP, snapshot.signal_dbm, now, &act);
+  const int32_t effectiveRssi = snapshot.signal_dbm < 0 ? snapshot.signal_dbm : (foundBss && matchedBss && matchedBss->signal_dbm < 0 ? matchedBss->signal_dbm : -60);
+  wifi_sm_on_connect_done(&gSm, code, snapshot.state == NW_STA_UP, effectiveRssi, now, &act);
   if (act.bits & WIFI_ACT_POST_LINK_UP) {
     if (foundBss && matchedBss) {
       gConnectedBss = *matchedBss;
@@ -420,30 +425,15 @@ void on_link_update(const nw_wifi_status *status) {
 // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
 // ones of each direction, and per-kind counts for the traffic line.
 struct Kinds { uint32_t arp, ip4, dhcp, ip6, other; } gKindsIn, gKindsOut;
-// fuxi probe: TCP opens and answers per family [family][syn out, syn-ack in, rst in, rst out], neighbour solicit/advert [out][ns, na],
-// ARP asking for this address and ARP replies sent.
-uint32_t gFuxiAddr;
-uint32_t fuxi_tcp_counts[2][4], fuxi_nd[2][2], fuxi_arp_for_us, fuxi_arp_replies;
-void fuxi_tcp(const uint8_t *t, bool out, int fam) {
-  const uint8_t f = t[13]; uint32_t *c = fuxi_tcp_counts[fam];
-  if (out && (f & 0x12) == 0x02) c[0]++; else if (!out && (f & 0x12) == 0x12) c[1]++;
-  if (f & 0x04) c[out ? 3 : 2]++;
-}
 void note_frame(const uint8_t *e, size_t n, bool out) {
   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
   if (type == 0x0806) {
     k.arp++; static unsigned shown[2];
-    if (n >= 42 && !out && e[21] == 1 && gFuxiAddr && !memcmp(e + 38, &gFuxiAddr, 4)) fuxi_arp_for_us++;
-    if (n >= 42 && out && e[21] == 2) fuxi_arp_replies++;
     if (n >= 42 && shown[out]++ < 12) log(6, "wifi-net: arp %s op %u %u.%u.%u.%u asks %u.%u.%u.%u", dir, e[21], e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41]);
     return; }
-  if (type == 0x86dd) { k.ip6++;
-    if (n >= 54 + 14 && e[20] == 6) fuxi_tcp(e + 54, out, 1);
-    else if (n >= 54 + 2 && e[20] == 58 && (e[54] == 135 || e[54] == 136)) fuxi_nd[out][e[54] - 135]++;
-    return; }
+  if (type == 0x86dd) { k.ip6++; return; }
   if (type != 0x0800 || n < 34) { k.other++; return; }
   k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
-  if (ip[9] == 6 && n >= 14 + ihl + 14) fuxi_tcp(ip + ihl, out, 0);
   if (ip[9] != 17 || n < 14 + ihl + 8) return;
   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
   if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
@@ -971,17 +961,8 @@ int exec_cmd(WifiCmd &c) {
         c.ssid_len && c.ssid_len <= 32 ? c.ssid : nullptr, c.ssid_len <= 32 ? c.ssid_len : 0,
         c.mhz_count ? c.mhz : nullptr, c.mhz_count);
     state_lock();
-    const bool wasOnAir = gSm.scan == WIFI_SCAN_ON_AIR;
     wifi_sm_scan_on_air_result(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count, airNow);
     state_unlock();
-    if (result && !merged && wasOnAir) {
-      // round147: the firmware refused the scan (WMI scan start failure, mostly while joined). Without this wifid waited for a
-      // scan-done until the 22 s watchdog and Settings > Wi-Fi froze; answer from the cache instead.
-      WifiActions failAct{}; failAct.bits |= WIFI_ACT_POST_SCAN_DONE;
-      execute_actions(failAct);
-      static unsigned failShown;
-      if (failShown++ < 64) log(4, "wifi-net: on-air scan failed (%d): scan done posted from the cache (fresh=%d)", result, fresh_bss_count());
-    }
     if (result) {
       log(4, "wifi-net: scan rejected by module (%d, radio=%u sta=%u)", result, radio, raw.state);
       return ENETDOWN;
@@ -1265,7 +1246,13 @@ int apple80211(bool set, apple80211req &rq) {
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
-    const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+    int32_t rssi = static_cast<int32_t>(st.signal_dbm);
+    if (type == kRssi && rssi >= 0) {
+      state_lock();
+      rssi = gSm.last_rssi_dbm < 0 ? gSm.last_rssi_dbm : -60;
+      state_unlock();
+    }
+    const uint32_t v = static_cast<uint32_t>(type == kRssi ? rssi : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
@@ -1337,6 +1324,14 @@ int apple80211(bool set, apple80211req &rq) {
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
+    state_lock();
+    const int32_t savedRssi = gSm.last_rssi_dbm;
+    state_unlock();
+    auto resolveRssi = [&](int32_t bssRssi) -> int16_t {
+      if (st.signal_dbm < 0) return static_cast<int16_t>(st.signal_dbm);
+      if (bssRssi < 0) return static_cast<int16_t>(bssRssi);
+      return static_cast<int16_t>(savedRssi < 0 ? savedRssi : -60);
+    };
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       const uint32_t detectedCaps = wifi_proto_detect_ie_phy_caps(b.ie, b.ie_len);
@@ -1346,8 +1341,9 @@ int apple80211(bool set, apple80211req &rq) {
       gConnectedApPhyCaps = detectedCaps;
       state_unlock();
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     bool haveCached = false;
@@ -1360,15 +1356,17 @@ int apple80211(bool set, apple80211req &rq) {
     if (haveCached) {
       b.age_ms = 0;
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     uint64_t nowNs = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+    const int16_t curRssi = resolveRssi(0);
     wifi_proto_synthesize_current_network(&out.res, reinterpret_cast<const uint8_t *>(st.ssid),
                                           static_cast<uint8_t>(st.ssid_len <= 32 ? st.ssid_len : 32),
                                           reinterpret_cast<const uint8_t *>(st.bssid), st.freq_mhz,
-                                          st.signal_dbm, keyed, nowNs, rq.req_len);
+                                          curRssi, keyed, nowNs, rq.req_len);
     return copy_out(rq, &out.res, sizeof out.res); }
   default: return EOPNOTSUPP;
   }
@@ -1432,37 +1430,9 @@ class IO80211Interface : public IONetworkInterface {
 };
 OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
 
-// The network configuration's interface namer waits for a service of this class, opens it and only then publishes that IOKit is quiet;
-// everything that lists interfaces (the wireless daemon among them) waits for that. Interfaces here are named when they are made, so the
-// commands it sends (as properties of its connection) are only logged.
-class IONetworkStackUserClient : public IOUserClient {
-  OSDeclareDefaultStructors(IONetworkStackUserClient);
- public:
-  IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE {
-    static unsigned said;
-    if (said++ < 16) {
-      char text[200] = "?";
-      if (OSSerialize *s = OSSerialize::withCapacity(512)) { if (properties && properties->serialize(s)) strlcpy(text, s->text(), sizeof text); s->release(); }
-      log(6, "wifi-net: network stack command %s", text);
-    }
-    return kIOReturnSuccess;
-  }
-  IOReturn clientClose() APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
-};
-OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
-class IONetworkStack : public IOService {
-  OSDeclareDefaultStructors(IONetworkStack);
- public:
-  IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *, IOUserClient **handler) APPLE_KEXT_OVERRIDE {
-    IONetworkStackUserClient *client = OSTypeAlloc(IONetworkStackUserClient);
-    if (!client || !client->initWithTask(task, security, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
-    if (!client->attach(this)) { client->release(); return kIOReturnError; }
-    if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
-    log(6, "wifi-net: the network stack was opened (type %u)", static_cast<unsigned>(type));
-    *handler = client; return kIOReturnSuccess;
-  }
-};
-OSDefineMetaClassAndStructors(IONetworkStack, IOService);
+// IONetworkStack + IONetworkStackUserClient are defined and registered early by NetworkStackProbe.cpp
+// (so configd's InterfaceNamer always sees IONetworkStack even when Wi-Fi is disabled or firmware is absent).
+extern "C" void fuxi_network_stack_probe(void);
 
 namespace {
 
@@ -1475,8 +1445,7 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
 }
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
-  if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
-    if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release(); }
+  fuxi_network_stack_probe();
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
   if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }
@@ -1502,7 +1471,7 @@ void log_traffic() {
   char text[64] = "none"; ifaddr_t *list = nullptr;
   if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
     if (list[0]) { struct sockaddr_in a; memset(&a, 0, sizeof a);
-      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); memcpy(&gFuxiAddr, b, 4); } }
+      if (!ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) { const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr); snprintf(text, sizeof text, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); } }
     ifnet_free_address_list(list); }
   struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
   char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx);
@@ -1511,11 +1480,6 @@ void log_traffic() {
   log(6, "wifi-net: tx %s", tx);
   log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
   log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
-  log(6, "wifi-net: probe tcp4 syn %u synack %u rst-in %u rst-out %u | tcp6 syn %u synack %u rst-in %u rst-out %u",
-      fuxi_tcp_counts[0][0], fuxi_tcp_counts[0][1], fuxi_tcp_counts[0][2], fuxi_tcp_counts[0][3], fuxi_tcp_counts[1][0], fuxi_tcp_counts[1][1],
-      fuxi_tcp_counts[1][2], fuxi_tcp_counts[1][3]);
-  log(6, "wifi-net: probe arp for-us %u replies %u | nd out ns %u na %u | nd in ns %u na %u", fuxi_arp_for_us, fuxi_arp_replies,
-      fuxi_nd[1][0], fuxi_nd[1][1], fuxi_nd[0][0], fuxi_nd[0][1]);
   log(6, "wifi-net: input stalls %u, kicks %u, cleared after a kick %u, longest %u s", gStall.count, gStall.kicks, gStall.cleared, gStall.longest);
   log(6, "wifi-net: rx no buffer %u, chained %u, longest frame %u; tx refused %u", gRxNoBuffer, gRxChains, gRxLongest, gTxRefused);
   log(6, "wifi-net: rx batches %u largest %u", gRxBatches, gRxLargestBatch);
@@ -1726,11 +1690,7 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
 }
 
 // Called once the module has a station interface and a hardware address.
-extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
-  // fuxi round 32: IPv6 stopped answering right after iOS made a new temporary (privacy) address; test with the stable address only.
-  { int off = 0; int rc = sysctlbyname("net.inet6.ip6.use_tempaddr", nullptr, nullptr, &off, sizeof off);
-    log(6, "wifi-net: ipv6 temporary addresses off rc %d", rc); }
   if (gIf) return;
 #if SHENG_WIFI_ETHERNET
   if (gGrp) return;   // the ifnet comes later there
