@@ -218,9 +218,18 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v2
+      - name: restore gpu addon workdir cache
+        id: addon-workdir-cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fuxi-addon-work
+          key: fuxi-addon-work-${{ hashFiles('UniXNU-fuxi/scripts/build-audio-hal.py', 'UniXNU-fuxi/scripts/build-camera-hal.py', 'UniXNU-fuxi/scripts/build-bluetooth-userspace.py', 'UniXNU-fuxi/scripts/build-appleid-userspace.py', 'UniXNU-fuxi/scripts/build-wifi-userspace.py', 'UniXNU-fuxi/scripts/build-appsync.py', 'UniXNU/scripts/make-gpu-addon.py', 'UniXNU/scripts/build-boot-runtime.py') }}
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
+        env:
+          FUXI_ADDON_WORKDIR: ${{ runner.temp }}/fuxi-addon-work
         run: |
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
@@ -250,6 +259,12 @@ jobs:
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
             --os-appsync-root "$assets/appsync" \
             "${extra[@]}"
+      - name: save gpu addon workdir cache
+        if: always() && !inputs.root_image_only && steps.addon-workdir-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fuxi-addon-work
+          key: ${{ steps.addon-workdir-cache.outputs.cache-primary-key }}
       - name: check rust metal bridge output
         id: bridge-output
         if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
