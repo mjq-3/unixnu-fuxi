@@ -392,13 +392,11 @@ def main():
     bt_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qca-bluetooth.py'),
         str(qbt), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
     bt_inc = ['-I', pkg, '-I', qbt / 'include', '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
-    # USB-C owner and haptics: HidInputProbe.cpp calls fuxi_usb_probe() and
-    # FuxiHapticsProbe.cpp defines native_haptics_stats[10], but neither object was
-    # in this archive, so the final kernel link reported both missing.
+    # USB-C owner and haptics: HidInputProbe.cpp:200 calls fuxi_usb_probe() and
+    # FuxiHapticsProbe.cpp defines native_haptics_stats[10], but neither file was
+    # compiled here, so the final kernel link reported both symbols missing.
     compile_from_record(cxx_rec, pkg / 'UsbProbe.cpp', OUT / 'UsbProbe.o', extra=['-I', pkg], is_cpp=True)
-    board_objects.append(OUT / 'UsbProbe.o')
     compile_from_record(cxx_rec, pkg / 'FuxiHapticsProbe.cpp', OUT / 'FuxiHapticsProbe.o', extra=['-I', pkg], is_cpp=True)
-    board_objects.append(OUT / 'FuxiHapticsProbe.o')
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
     bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c: built by build-sheng-source-storage.py
 
@@ -464,6 +462,8 @@ def main():
         *video_objects,
         *bt_objects,
         *modem_objects,
+        OUT / 'UsbProbe.o',
+        OUT / 'FuxiHapticsProbe.o',
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
