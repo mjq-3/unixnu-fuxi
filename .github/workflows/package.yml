@@ -123,10 +123,24 @@ jobs:
           key: unixnu-feeds-${{ hashFiles('UniXNU/feeds.toml', 'UniXNU-fuxi/feeds.toml', 'UniXNU-fuxi/unixnu.lock') }}
       - name: restore ipsw cache
         id: ipsw-cache
+        # The 8.5 GB of extracted 24A446 payload is produced by `package`, not by the
+        # fetch above, so this restore only pays off from the second run onward. Only
+        # the extracted directory is cached; the .ipsw archive itself is not.
         uses: actions/cache/restore@v4
         with:
-          path: UniXNU/out/ipsw
-          key: unixnu-ipsw-${{ inputs.os }}-v1
+          path: UniXNU/out/ipsw/${{ inputs.os }}
+          key: unixnu-ipsw-payload-${{ inputs.os }}-v1
+      - name: restore xnu build tree cache
+        id: xnu-build-cache
+        # out/fuxi/<os>/fuxi/tree/build (283 MB) and .cache/xnu-work (340 MB) hold the
+        # object files and patched sources that the kernel passes rewrite every run.
+        # Keyed on everything that changes them, so a package/-only edit still hits.
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/build
+            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/.cache/xnu-work
+          key: unixnu-xnu-tree-${{ inputs.os }}-${{ hashFiles('UniXNU-fuxi/patches/xnu/**', 'UniXNU-fuxi/configs/fuxi_defconfig', 'UniXNU-fuxi/board.toml', 'UniXNU/patches/xnu/**', 'UniXNU/patches/xnu-12377/**') }}
       - name: fetch and trust bundle
         working-directory: UniXNU-fuxi
         run: |
@@ -147,8 +161,16 @@ jobs:
         if: steps.ipsw-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: UniXNU/out/ipsw
+          path: UniXNU/out/ipsw/${{ inputs.os }}
           key: ${{ steps.ipsw-cache.outputs.cache-primary-key }}
+      - name: save xnu build tree cache
+        if: steps.xnu-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/build
+            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/.cache/xnu-work
+          key: ${{ steps.xnu-build-cache.outputs.cache-primary-key }}
       - name: restore rust metal bridge cache
         id: bridge-cache
         if: ${{ !inputs.root_image_only }}
