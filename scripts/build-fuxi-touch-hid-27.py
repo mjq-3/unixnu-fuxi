@@ -392,12 +392,12 @@ def main():
     bt_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qca-bluetooth.py'),
         str(qbt), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
     bt_inc = ['-I', pkg, '-I', qbt / 'include', '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
-    # Haptics: FuxiHapticsProbe.cpp defines native_haptics_stats[10], which
-    # LegacyDisplayProbe.cpp reads; the file was never compiled here.
-    # UsbProbe.cpp is deliberately NOT compiled: it is the QcomDwc3 entry point and
-    # pulls in the whole libFuxiUsb.a surface this fork does not build. fuxi_usb_probe
-    # is a no-op in FuxiUcsiStubs.c instead.
-    compile_from_record(cxx_rec, pkg / 'FuxiHapticsProbe.cpp', OUT / 'FuxiHapticsProbe.o', extra=['-I', pkg], is_cpp=True)
+    # Haptics and USB: FuxiHaptics.cpp (built by the 'FuxiHaptics' stem below) owns
+    # the driver and now defines native_haptics_stats itself; compiling the retired
+    # FuxiHapticsProbe.cpp as well produced 46 duplicate symbols. UsbProbe.cpp is
+    # deliberately NOT compiled either: it is the QcomDwc3 entry point and pulls in
+    # the whole libFuxiUsb.a surface this fork does not build, so fuxi_usb_probe is a
+    # no-op in FuxiUcsiStubs.c instead.
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
     bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c: built by build-sheng-source-storage.py
 
@@ -463,7 +463,6 @@ def main():
         *video_objects,
         *bt_objects,
         *modem_objects,
-        OUT / 'FuxiHapticsProbe.o',
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
