@@ -28,6 +28,7 @@
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
+extern "C" void fuxi_wifi_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
 static volatile bool gSliderAuthoritative = false;
@@ -112,31 +113,9 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
     return rc;
 }
 
-// Panel refresh: m3-38-0c-0a stock dtbo timing@1 (120 Hz) qcom,mdss-dsi-timing-switch-command, sent on the same command-DMA path.
-// The only difference to timing@0 (60 Hz) is DCS 60 00 instead of 60 08; transfer time 7300 us fits the 8.33 ms frame.
-volatile bool gRateDirty = true;
-int sendShort(uint8_t a, uint8_t b) {return dsiSend(0x80150000u | (uint32_t)b << 8 | a, 0, 1);}
-int sendLong(uint32_t bytes, unsigned n, bool last) {(void)last; return dsiSend(0xc0390000u | n, bytes | (n < 4 ? 0xff000000u : 0), 2);}
-void sendPanelRate() {
-    uint32_t hz = 120;
-    PE_parse_boot_argn("panel-hz", &hz, sizeof hz);
-    const uint8_t mode = hz >= 120 ? 0x00 : 0x08;
-    int rc = sendLong(0x5a5af0, 3, false);
-    if (!rc) rc = sendShort(0x60, mode);
-    if (!rc) rc = sendLong(0xbd3000b0, 4, false);
-    if (!rc) rc = sendShort(0xbd, 0x04);
-    if (!rc) rc = sendLong(0xf21600b0, 4, false);
-    if (!rc) rc = sendLong(0x7001f2, 3, false);
-    if (!rc) rc = sendShort(0xf7, 0x0f);
-    if (!rc) rc = sendLong(0xa5a5f0, 3, true);
-    printf("[fuxi-backlight] panel rate %u Hz (60 %02x) rc=%d\n", hz >= 120 ? 120u : 60u, mode, rc);
-    if (!rc) gRateDirty = false;
-}
-
 // DCS long write 51 <hi> <lo>: last + long packet, type 0x39, 3 bytes.
 int sendLevel(uint32_t level) {
     if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
-    if (gRateDirty && level) sendPanelRate();
     const int rc = dsiSend(0xc0390003u, 0xff000051u | (level & 0xff) << 16 | ((level >> 8) & 0xff) << 8, 2);
     if (rc) {
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
@@ -218,6 +197,7 @@ class FuxiBacklight : public IOService {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             fuxi_cpufreq_display_power(false);
             fuxi_gpu_display_power(false);
+            fuxi_wifi_display_power(false);
         }
     }
     void publish(uint32_t value) {
@@ -302,7 +282,7 @@ public:
             if (sleepPower) sleepPower->cancelTimeout();
             fuxi_cpufreq_display_power(true);
             fuxi_gpu_display_power(true);
-            gRateDirty = true;
+            fuxi_wifi_display_power(true);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -384,6 +364,7 @@ public:
                 if (sleepPower) sleepPower->cancelTimeout();
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
+                fuxi_wifi_display_power(true);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
