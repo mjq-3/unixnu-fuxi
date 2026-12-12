@@ -1,4 +1,4 @@
-﻿name: package
+name: package
 
 # Standard UniXNU packaging workflow (docs/porting/packaging.md).
 # The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
@@ -6,9 +6,6 @@
 # them, then delete the run. Run it in a fork of this repository.
 
 on:
-  push:
-    branches: [kb-adsp]
-    paths-ignore: ["porting.toml", "README.md", "docs/**"]
   workflow_dispatch:
     inputs:
       os:
@@ -24,6 +21,18 @@ on:
         description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
         type: boolean
         default: false
+      usb_debug:
+        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
+        type: boolean
+        default: false
+      absinthe_relay:
+        description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
+        type: string
+        default: ""
+      fp_engines_url:
+        description: "Optional URL to Apple Music arm64-v8a .zip/.apk/.apks/.tar.gz containing libCoreADI.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,7 +52,7 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: mjq-3/UniXNU
+          repository: Mrioosts/UniXNU
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
@@ -101,7 +110,7 @@ jobs:
               raise SystemExit('Set repository secret FUXI_A740_ZAP_MBN_B64 to the base64-encoded Xiaomi 13 a740_zap.mbn.')
           blob = base64.b64decode(raw_b64)
           expected_bytes = 12088
-          expected_sha = 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282'
+          expected_sha = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
           actual_sha = hashlib.sha256(blob).hexdigest()
           if len(blob) != expected_bytes or actual_sha != expected_sha:
               raise SystemExit(f'FUXI_A740_ZAP_MBN_B64 mismatch: got {len(blob)} bytes sha256={actual_sha}, want {expected_bytes} bytes sha256={expected_sha}')
@@ -110,37 +119,6 @@ jobs:
           dest.write_bytes(blob)
           print(f'Verified fuxi a740_zap.mbn ({len(blob)} bytes, sha256={actual_sha[:16]}...)')
           PY
-      # Caching the feed checkouts and the extracted IPSW saves most of a run:
-      # `unixnu fetch` re-clones every third-party source (xnu, corecrypto,
-      # libpthread, QcomXnuUsbDebug, ... several GB) and the IPSW download is
-      # 8.4 GB. Neither changes between commits that only touch package/ or
-      # patches/, so key them on the inputs that actually pin them.
-      - name: restore unixnu feeds cache
-        id: feeds-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: UniXNU/out/feeds
-          key: unixnu-feeds-${{ hashFiles('UniXNU/feeds.toml', 'UniXNU-fuxi/feeds.toml', 'UniXNU-fuxi/unixnu.lock') }}
-      - name: restore ipsw cache
-        id: ipsw-cache
-        # The 8.5 GB of extracted 24A446 payload is produced by `package`, not by the
-        # fetch above, so this restore only pays off from the second run onward. Only
-        # the extracted directory is cached; the .ipsw archive itself is not.
-        uses: actions/cache/restore@v4
-        with:
-          path: UniXNU/out/ipsw/${{ inputs.os }}
-          key: unixnu-ipsw-payload-${{ inputs.os }}-v1
-      - name: restore xnu build tree cache
-        id: xnu-build-cache
-        # out/fuxi/<os>/fuxi/tree/build (283 MB) and .cache/xnu-work (340 MB) hold the
-        # object files and patched sources that the kernel passes rewrite every run.
-        # Keyed on everything that changes them, so a package/-only edit still hits.
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/build
-            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/.cache/xnu-work
-          key: unixnu-xnu-tree-${{ inputs.os }}-${{ hashFiles('UniXNU-fuxi/patches/xnu/**', 'UniXNU-fuxi/configs/fuxi_defconfig', 'UniXNU-fuxi/board.toml', 'UniXNU/patches/xnu/**', 'UniXNU/patches/xnu-12377/**') }}
       - name: fetch and trust bundle
         working-directory: UniXNU-fuxi
         run: |
@@ -151,26 +129,6 @@ jobs:
             systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
             python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
           fi
-      - name: save unixnu feeds cache
-        if: steps.feeds-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: UniXNU/out/feeds
-          key: ${{ steps.feeds-cache.outputs.cache-primary-key }}
-      - name: save ipsw cache
-        if: steps.ipsw-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: UniXNU/out/ipsw/${{ inputs.os }}
-          key: ${{ steps.ipsw-cache.outputs.cache-primary-key }}
-      - name: save xnu build tree cache
-        if: steps.xnu-build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/build
-            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/tree/.cache/xnu-work
-          key: ${{ steps.xnu-build-cache.outputs.cache-primary-key }}
       - name: restore rust metal bridge cache
         id: bridge-cache
         if: ${{ !inputs.root_image_only }}
@@ -206,6 +164,12 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/wcn7850
           key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
+      - name: restore bluetooth firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
       - name: restore appsync signer cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
@@ -218,11 +182,46 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v2
-
+      - name: check CoreADI fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: restore unicorn ios arm64 cache
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/unicorn-ios
+          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
+      - name: build fuxi-fpengine and stage CoreADI libraries
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+        working-directory: UniXNU-fuxi
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/fp-engines-archive"
+          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
+          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
+          else
+            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
+          fi
+          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
+          rm -f "$archive"
+          python3 scripts/build-fuxi-fpengine.py \
+            --cache-dir .cache/unicorn-ios \
+            --output "$RUNNER_TEMP/fuxi-fpengine"
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
-
         run: |
           extra=()
           if [ "${{ inputs.root_image }}" = "true" ]; then
@@ -243,6 +242,7 @@ jobs:
             --target ios27 \
             --wifi \
             --audio \
+            --camera \
             --bluetooth \
             --appsync \
             --appleid \
@@ -252,7 +252,6 @@ jobs:
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
             --os-appsync-root "$assets/appsync" \
             "${extra[@]}"
-
       - name: check rust metal bridge output
         id: bridge-output
         if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
@@ -312,6 +311,26 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: enable usb debug serial mode
+        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -368,7 +387,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}
+          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
           retention-days: 7
           if-no-files-found: error
           path: |
