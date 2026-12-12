@@ -6,8 +6,30 @@ Files already present with the pinned digest are kept. Usage: fetch-sources.py [
 import hashlib
 import json
 import sys
+import time
 import urllib.request
 from pathlib import Path
+
+# A single plain urlopen used to abort the whole QcomIris build on one 502 from
+# the upstream host, so retry with backoff and fall back to a proxy prefix.
+MIRRORS = ('', 'https://gh-proxy.com/', 'https://ghfast.top/')
+
+
+def fetch(lock, path):
+    base = f"{lock['url']}/plain/{path}?h={lock['ref']}"
+    errors = []
+    for attempt in range(4):
+        for mirror in MIRRORS:
+            url = mirror + base if mirror else base
+            try:
+                request = urllib.request.Request(url, headers={'User-Agent': 'unixnu-fetch/1'})
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    return response.read()
+            except Exception as exc:              # URLError, HTTPError, timeouts
+                errors.append(f'{url}: {exc}')
+        time.sleep(2 * (attempt + 1))
+    raise SystemExit('cannot fetch ' + path + '\n  ' + '\n  '.join(errors[-6:]))
+
 
 root = Path(__file__).resolve().parents[1]
 lock = json.loads((root / 'tools/source-lock.json').read_text())['linux']
@@ -19,10 +41,7 @@ for path, digest in lock['files'].items():
         continue
     if offline:
         raise SystemExit(f'missing or changed: {target}')
-    url = f"{lock['url']}/plain/{path}?h={lock['ref']}"
-    request = urllib.request.Request(url, headers={'User-Agent': 'unixnu-fetch/1'})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
+    data = fetch(lock, path)
     actual = hashlib.sha256(data).hexdigest()
     if actual != digest:
         raise SystemExit(f'{path}: sha256 {actual}, pinned {digest}')
