@@ -863,11 +863,17 @@ cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
-adreno_stubs = '''
+# CpuFreqProbe.cpp calls native_adreno_submit_count() unconditionally and
+# libAdreno740.a does not export it, so this one stub is always emitted. The other
+# eleven hooks are only stubs when Adreno is off; with it on, libAdreno740.a
+# provides them and emitting both produced duplicate symbols.
+adreno_count_stub = '''
+extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
+'''
+adreno_stubs = '' if native_adreno else '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
-extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
@@ -1073,11 +1079,14 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
+# NetworkStackProbe.late.o is not linked: package/NetworkStackProbe.cpp and
+# package/WifiNet.cpp both define IONetworkStack and IONetworkStackUserClient in full,
+# and WifiNet's copy carries the interface naming the wireless daemon needs. Linking
+# both produced duplicate symbols for the class, its metaclass and its operators.
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', thermal_level_late,
      OUT / 'CpuFreqProbe.o', OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
-     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
-     netstack_late])
+     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
