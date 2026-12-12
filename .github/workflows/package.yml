@@ -110,6 +110,23 @@ jobs:
           dest.write_bytes(blob)
           print(f'Verified fuxi a740_zap.mbn ({len(blob)} bytes, sha256={actual_sha[:16]}...)')
           PY
+      # Caching the feed checkouts and the extracted IPSW saves most of a run:
+      # `unixnu fetch` re-clones every third-party source (xnu, corecrypto,
+      # libpthread, QcomXnuUsbDebug, ... several GB) and the IPSW download is
+      # 8.4 GB. Neither changes between commits that only touch package/ or
+      # patches/, so key them on the inputs that actually pin them.
+      - name: restore unixnu feeds cache
+        id: feeds-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/feeds
+          key: unixnu-feeds-${{ hashFiles('UniXNU/feeds.toml', 'UniXNU-fuxi/feeds.toml', 'UniXNU-fuxi/unixnu.lock') }}
+      - name: restore ipsw cache
+        id: ipsw-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/ipsw
+          key: unixnu-ipsw-${{ inputs.os }}-v1
       - name: fetch and trust bundle
         working-directory: UniXNU-fuxi
         run: |
@@ -120,6 +137,18 @@ jobs:
             systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
             python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
           fi
+      - name: save unixnu feeds cache
+        if: steps.feeds-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/feeds
+          key: ${{ steps.feeds-cache.outputs.cache-primary-key }}
+      - name: save ipsw cache
+        if: steps.ipsw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: UniXNU/out/ipsw
+          key: ${{ steps.ipsw-cache.outputs.cache-primary-key }}
       - name: restore rust metal bridge cache
         id: bridge-cache
         if: ${{ !inputs.root_image_only }}
