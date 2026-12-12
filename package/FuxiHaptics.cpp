@@ -268,6 +268,13 @@ void initThread(void *, wait_result_t) {
 }  // namespace
 
 static uint32_t gSetCalls = 0;
+/* [fuxi-snap-io] telemetry that package/LegacyDisplayProbe.cpp reads:
+ * [0] stage, [1..3] config/pattern/boost APIDs, [4] cfg_rev2<<8|ptn_rev2,
+ * [5] is_hv|clamp_5v<<1|fault<<8, [6] taps_ok, [7] pulses_ok, [8] errors,
+ * [9] last_rc. FuxiHapticsProbe.cpp used to declare these; this driver replaced it
+ * and never carried the array over. */
+extern "C" volatile int32_t native_haptics_stats[10];
+
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
     if (!gReady || !gLock) return -1;
     if (gSetCalls < 12) IOLog("[fuxi-haptics] set #%u amp=%u dur=%u\n", gSetCalls, amp, duration_ms);
@@ -280,6 +287,7 @@ extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
 }
 
 extern "C" void fuxi_haptics_probe(void) {
+    native_haptics_stats[0] = 1;
     unsigned disable = 0;
     if (PE_parse_boot_argn("no-haptics", &disable, sizeof disable) && disable) return;
     thread_t th = nullptr;
