@@ -156,7 +156,6 @@ kernel_args = [
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "sched_preemption_disable_debug_mode=0",
-  "interrupt-masked-debug-mode=0",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
@@ -179,7 +178,6 @@ kernel_args = [
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=3",
   "offline-legacy-pm=1",
-  "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
@@ -205,11 +203,14 @@ kernel_args = [
   "wifi=5",
   "touch-hid=1",
   "thermal=1",
-  # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
   "cpufreq=4",
   "cpufreq-boost=1",
   "bluetooth=1",
   "appsync=1",
+  "sheng-ipa-fw=1",
+  "sheng-ipa-hw=1",
+  "fuxi-ipa-smp2p=1",
+  "fuxi-ipa-hs=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
