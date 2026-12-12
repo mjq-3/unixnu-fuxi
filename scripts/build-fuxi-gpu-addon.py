@@ -5,7 +5,6 @@ Reuses UniXNU/scripts/build-boot-runtime.py's exact plugin build, addon packagin
 CDHash verification without requiring a decrypted OS DMG mount.
 """
 import argparse
-import contextlib
 import importlib.util
 import json
 import os
@@ -850,8 +849,83 @@ static void fuxiHookMetalLayer(void) {
         fuxiOrigMetalLayerSetPF = (void (*)(id, SEL, NSUInteger))method_setImplementation(m, (IMP)fuxiMetalLayerSetPF);
     }
 }
+static id (*fuxiOrigHdrMetalCtxInit)(id, SEL);
+static id fuxiHdrMetalCtxInit(id self, SEL cmd) {
+    // ImageIO's HDRImageConverter_Metal only skips Metal when [MTLDevice name] contains
+    // "Paravirtual" or "Intel" (neither supports argument buffers). On AdrenoMetal,
+    // MTLArgumentEncoder is unimplemented so constantDataAtIndex:3 returns NULL -> SIGSEGV
+    // (far=0x20) on HDR/GainMap/HEIC thumbnails in Files/Photos. Returning nil from
+    // -[HDRMetalContext init] triggers ImageIO's built-in SIMD CPU fallback cleanly.
+    (void)cmd;
+    if (self) CFRelease((__bridge CFTypeRef)self);
+    return nil;
+}
+static void fuxiHookImageIOHdr(void) {
+    if (fuxiOrigHdrMetalCtxInit) return;
+    Class cls = objc_getClass("HDRMetalContext");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+    if (m && method_getNumberOfArguments(m) == 2) {
+        fuxiOrigHdrMetalCtxInit = (id (*)(id, SEL))method_setImplementation(m, (IMP)fuxiHdrMetalCtxInit);
+    }
+}
+// Xiaomi 13 (fuxi) has a physically smaller screen corner radius (~92 px on 1080x2400) than
+// iPhone 17 V57AP (55 pt = 165 px on 1206x2622). Clamping iOS display corner radius getters to
+// 26.0 pt keeps Apple's continuous squircle mask tucked behind fuxi's physical glass bezel so
+// app transitions/sheets stop exposing flickering black corner triangles while staying rounded.
+static const CGFloat kFuxiDisplayCornerRadiusMax = 26.0;
+static void fuxiCapDisplayCornerRadius(const char *clsName, const char *selName) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) return;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 2) return;
+    char retType[16] = {};
+    method_getReturnType(m, retType, sizeof retType);
+    if (retType[0] != 'd') return;
+    unsigned count = 0;
+    BOOL own = NO;
+    Method *list = class_copyMethodList(cls, &count);
+    for (unsigned i = 0; i < count; ++i) {
+        if (list[i] == m) { own = YES; break; }
+    }
+    free(list);
+    if (!own) return;
+    __block CGFloat (*orig)(id, SEL) = (CGFloat (*)(id, SEL))method_getImplementation(m);
+    IMP wrapped = imp_implementationWithBlock(^CGFloat(id obj) {
+        CGFloat r = orig(obj, sel);
+        return (r > kFuxiDisplayCornerRadiusMax) ? kFuxiDisplayCornerRadiusMax : r;
+    });
+    method_setImplementation(m, wrapped);
+}
+static void fuxiHookDisplayCornerRadius(void) {
+    static BOOL uiScreenHooked, traitHooked, fbsHooked, windowSceneHooked;
+    if (!uiScreenHooked && objc_getClass("UIScreen")) {
+        uiScreenHooked = YES;
+        fuxiCapDisplayCornerRadius("UIScreen", "_displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIScreen", "_displayCornerRadiusIgnoringZoom");
+        fuxiCapDisplayCornerRadius("UIScreen", "displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIScreen", "displayCornerRadiusIgnoringZoom");
+    }
+    if (!traitHooked && objc_getClass("UITraitCollection")) {
+        traitHooked = YES;
+        fuxiCapDisplayCornerRadius("UITraitCollection", "displayCornerRadius");
+    }
+    if (!fbsHooked && objc_getClass("FBSDisplayConfiguration")) {
+        fbsHooked = YES;
+        fuxiCapDisplayCornerRadius("FBSDisplayConfiguration", "emulatedDisplayCornerRadius");
+        fuxiCapDisplayCornerRadius("FBSDisplayConfiguration", "displayCornerRadius");
+    }
+    if (!windowSceneHooked && objc_getClass("UIWindowScene")) {
+        windowSceneHooked = YES;
+        fuxiCapDisplayCornerRadius("UIWindowScene", "_displayCornerRadius");
+        fuxiCapDisplayCornerRadius("UIWindowScene", "displayCornerRadius");
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookMetalLayer();
+    fuxiHookImageIOHdr();
+    fuxiHookDisplayCornerRadius();
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -864,9 +938,9 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
         if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
     }
     fuxiHookStatusBars();
-    // StatusKitUI may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    // StatusKitUI / ImageIO / UIKit may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
     for (int i = 1; i <= 5; ++i)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); fuxiHookDisplayCornerRadius(); });
 }
 '''
     return source
@@ -1057,23 +1131,117 @@ def main():
                 if old_fn_end in updated:
                     updated = updated.replace(old_fn_end, new_fn_end, 1)
                 # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
-                # to MTLPixelFormatRGBA16Float (115) in NBTexture and NBDevice render pipelines so apps
-                # like Weather (com.apple.weather) match the downgraded CAMetalLayer drawable format cleanly.
-                old_pvrtc = ' if(isPvrtc(out->format)) {'
-                new_pvrtc = (
-                    ' if(out->format>=552 && out->format<=555)out->format=MTLPixelFormatRGBA16Float;\n'
-                    ' if(isPvrtc(out->format)) {'
+                # to MTLPixelFormatRGBA16Float (115) for non-compositor apps (e.g. Weather) on standalone
+                # textures and render pipelines to match the downgraded CAMetalLayer drawable format.
+                # Do NOT remap inside textureDescriptor() globally: metal2vulkan-runtime natively supports
+                # 4bpp BGR10_XR (554/555) and 2-plane 'b3a8' IOSurfaces, and rewriting 554/555 -> 115 (8bpp)
+                # breaks IOSurface stride/format matching in backboardd.
+                old_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;'
                 )
-                if old_pvrtc in updated:
-                    updated = updated.replace(old_pvrtc, new_pvrtc, 1)
+                new_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                    ' if(!isRenderServer() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                )
+                if old_tex_new in updated:
+                    updated = updated.replace(old_tex_new, new_tex_new, 1)
                 old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
                 new_rp_col = (
                     '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
-                    '  if(fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  if(!isRenderServer() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
                     '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
                 )
                 if old_rp_col in updated:
                     updated = updated.replace(old_rp_col, new_rp_col, 1)
+                # Fix permanent MTLCommandQueue FIFO deadlock in backboardd when a command buffer is
+                # enqueued (QuartzCore calls [cb enqueue] on every CB) and then refused locally
+                # (self.encodeFailure != nil). metal2vulkan-runtime::WorkState::enqueue() pushes a strong
+                # Arc<CbInner> with pending=None into fifo.entries, and CommandBuffer has no Drop impl to
+                # unqueue it; when -[NBCommandBuffer submit] skips nmb_command_buffer_commit() and calls
+                # nmb_command_buffer_release(), the uncommitted entry stays at the FIFO head forever and
+                # permanently wedges every subsequent waitUntilScheduled() on that queue.
+                # Keeping enqueue state in ObjC (while still running encodeDrain()) lets WorkState::commit()
+                # push only valid committed CBs atomically, and ensures refused/abandoned CBs drop cleanly.
+                old_cb_props = '@property(atomic) BOOL committed,failedLocally;'
+                new_cb_props = '@property(atomic) BOOL committed,failedLocally,fuxiEnqueued;'
+                if old_cb_props in updated:
+                    updated = updated.replace(old_cb_props, new_cb_props, 1)
+                old_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}'
+                )
+                new_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){\n'
+                    '  self.encodeFailure=what;\n'
+                    '  NBLOG(@"native-metal: command buffer refused: %@",what);\n'
+                    '  static std::atomic<uint32_t> fuxiRefuseCount{0};\n'
+                    '  const uint32_t n=fuxiRefuseCount.fetch_add(1,std::memory_order_relaxed)+1;\n'
+                    '  if(n<=16 || (n%64)==0)os_log_error(OS_LOG_DEFAULT,"[fuxi-metal-refuse] %s #%u: %{public}s",getprogname(),n,what.UTF8String?:"?");\n'
+                    ' }'
+                )
+                if old_cb_refuse in updated:
+                    updated = updated.replace(old_cb_refuse, new_cb_refuse, 1)
+                old_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;'
+                )
+                new_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;\n'
+                    ' if(!self.committed && self.fuxiEnqueued)return MTLCommandBufferStatusEnqueued;'
+                )
+                if old_cb_status in updated:
+                    updated = updated.replace(old_cb_status, new_cb_status, 1)
+                old_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];\n'
+                    '}'
+                )
+                new_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' self.fuxiEnqueued=YES;\n'
+                    '}'
+                )
+                if old_cb_enqueue in updated:
+                    updated = updated.replace(old_cb_enqueue, new_cb_enqueue, 1)
+                # ImageIO's -[HDRMetalContext init] triggers dlopen(NativeAdrenoMetalPlugin) via
+                # MTLCreateSystemDefaultDevice() while the first init call is already on the stack,
+                # so swizzling -[HDRMetalContext init] inside our plugin constructor is too late for
+                # that first call. Immediately afterward, -[HDRMetalContext init] loads ImageIO's
+                # archive.metallib via newBinaryArchiveWithDescriptor:error: (and/or newLibraryWithFile:).
+                # AdrenoMetal lacks MTLArgumentEncoder (causing constantDataAtIndex:3 -> NULL ->
+                # SIGSEGV far=0x20 at ImageIO+0x107650 in Files/Photos). Rejecting ImageIO.framework's
+                # binary archive / metallib here makes even the very first -[HDRMetalContext init]
+                # return nil cleanly and fall back to ImageIO's built-in SIMD CPU converter.
+                old_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                new_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' if(path && [path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                if old_lib_file in updated:
+                    updated = updated.replace(old_lib_file, new_lib_file, 1)
+                old_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}'
+                )
+                new_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}\n'
+                    ' if(d.url && d.url.path && [d.url.path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}'
+                )
+                if old_bin_arch in updated:
+                    updated = updated.replace(old_bin_arch, new_bin_arch, 1)
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)
@@ -1110,17 +1278,7 @@ def main():
     camera_report = None
     system_bundles = ()
     system_executables = {}
-    # CI caches the six userspace trees built below, so the scratch directory is
-    # overridable: FUXI_ADDON_WORKDIR points at a persistent path that survives the
-    # run, and everything is rebuilt inside it as usual. Unset (the default) keeps the
-    # original behaviour of a TemporaryDirectory removed on exit.
-    _persistent_work = os.environ.get('FUXI_ADDON_WORKDIR')
-    if _persistent_work:
-        Path(_persistent_work).expanduser().mkdir(parents=True, exist_ok=True)
-        _work_cm = contextlib.nullcontext(str(Path(_persistent_work).expanduser()))
-    else:
-        _work_cm = tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent)
-    with _work_cm as td:
+    with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
@@ -1250,12 +1408,18 @@ def main():
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
             if args.target != 'macos27':
-                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters) compiles CIKL
-                # fallback kernels on CI::MetalContext when NBFunction lacks full AIR return/arg reflection,
-                # hitting CI::MetalContext::vtable[+0x278] == return 0 and crashing at CoreImage+0x1a82c
-                # (FAR 0x28). Setting CI_ENABLE_METAL_GPU=0 for com.apple.cameracaptured routes CoreImage
-                # onto CI::SWContext (CPU) while leaving Metal GPU enabled for backboardd/Camera.app preview.
-                launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
+                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters / CCPortrait)
+                # compiles CIKL fallback kernels on CI::MetalContext (CoreImage+0x1a82c SIGSEGV) and
+                # prewarms CCPortrait SDOF (UniLibrary.m assert self.coreImageLibrary when CI Metal is
+                # disabled). Setting both CI_ENABLE_METAL_GPU=0 and CI_SKIP_PREWARMING_SDOF_RENDERING=1
+                # on com.apple.cameracaptured skips both while keeping Metal enabled for Camera.app/backboardd.
+                launchd_job_env = (
+                    {'com.apple.cameracaptured': {
+                        'CI_ENABLE_METAL_GPU': '0',
+                        'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                    }}
+                    if args.camera else None
+                )
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
                     launchd_job_env, bt_job_overrides,
@@ -1279,7 +1443,13 @@ def main():
             empty_daemons = work / 'empty-daemons'
             empty_daemons.mkdir(exist_ok=True)
             bt_xpc = work / 'bt-xpc/launchd.plist'
-            launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
+            launchd_job_env = (
+                {'com.apple.cameracaptured': {
+                    'CI_ENABLE_METAL_GPU': '0',
+                    'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                }}
+                if args.camera else None
+            )
             wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, launchd_job_env, bt_job_overrides)
             wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
             bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
