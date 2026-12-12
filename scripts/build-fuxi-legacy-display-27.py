@@ -714,14 +714,15 @@ def adapt_fuxi_legacy_display(source):
             '            if(valid) {\n'
             '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
             '                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);',
-            '            // Logical canvas for Xiaomi 13 1080x2400 @3x panel: default 1125x2496 (375x832 pt, exact @3x multiples,\n'
-            '            // 1.0417x isotropic hardware downscale on SM8550 DPU 9.0 VIG0 QSEED4). Override via fuxi-canvas=1080/1125/1170/1206.\n'
+            '            // Logical canvas for Xiaomi 13 1080x2400 @3x panel: default 1206x2622 (402x874 pt @3x, exact iPhone 17 V57AP\n'
+            '            // native resolution so third-party apps run full-screen without Classic Mode letterboxing; SM8550 DPU 9.0 VIG0\n'
+            '            // QSEED4 hardware-downscales 1206x2622 -> 1080x2400). Override via fuxi-canvas=1080/1125/1170/1206.\n'
             '            uint32_t canvasW=(uint32_t)video.v_width,canvasH=(uint32_t)video.v_height;\n'
             '            if(video.v_width==1080u && video.v_height==2400u) {\n'
-            '                unsigned canvasArg=1125u;PE_parse_boot_argn("fuxi-canvas",&canvasArg,sizeof(canvasArg));\n'
-            '                if(canvasArg==1125u){canvasW=1125u;canvasH=2496u;}\n'
-            '                else if(canvasArg==1170u){canvasW=1170u;canvasH=2598u;}\n'
-            '                else if(canvasArg==1206u){canvasW=1206u;canvasH=2682u;}\n'
+            '                unsigned canvasArg=1206u;PE_parse_boot_argn("fuxi-canvas",&canvasArg,sizeof(canvasArg));\n'
+            '                if(canvasArg==1206u){canvasW=1206u;canvasH=2622u;}\n'
+            '                else if(canvasArg==1170u){canvasW=1170u;canvasH=2532u;}\n'
+            '                else if(canvasArg==1125u){canvasW=1125u;canvasH=2436u;}\n'
             '            }\n'
             '            installBootDimensions(canvasW,canvasH);\n'
             '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -863,17 +864,11 @@ cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
 
 native_adreno = os.environ.get('XNU_NATIVE_ADRENO', '0') == '1'
-# CpuFreqProbe.cpp calls native_adreno_submit_count() unconditionally and
-# libAdreno740.a does not export it, so this one stub is always emitted. The other
-# eleven hooks are only stubs when Adreno is off; with it on, libAdreno740.a
-# provides them and emitting both produced duplicate symbols.
-adreno_count_stub = '''
-extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
-'''
 adreno_stubs = '' if native_adreno else '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
+extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
@@ -959,8 +954,7 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 // arm64e.kernel link resolves PAC auth pointers cleanly (equivalent to absent weak hooks).
 extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {{return -1;}}
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) {{return KERN_NOT_SUPPORTED;}}
-extern "C" {{ volatile int32_t native_haptics_stats[10]; }}
-{adreno_stubs}{adreno_count_stub}''')
+{adreno_stubs}''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-I', str(DEVICE / 'package')])
@@ -1080,10 +1074,6 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
-# NetworkStackProbe.late.o is not linked: package/NetworkStackProbe.cpp and
-# package/WifiNet.cpp both define IONetworkStack and IONetworkStackUserClient in full,
-# and WifiNet's copy carries the interface naming the wireless daemon needs. Linking
-# both produced duplicate symbols for the class, its metaclass and its operators.
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', thermal_level_late,
      OUT / 'CpuFreqProbe.o', OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
