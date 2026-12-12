@@ -1,11 +1,12 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8722,6 +8722,21 @@
+@@ -8721,6 +8721,22 @@
  		audio_status = audio_error;
  	}
  	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);
-+	/* fuxi bluetooth (from UniXNU-sheng sheng-bluetooth-runtime.patch): BlueTool, the patched bluetoothd and QcaBTType0.dylib over
-+	 * /usr/sbin and /usr/lib, so the system's launchd jobs and dyld lookup are unchanged. */
++	/* fuxi bluetooth (matching UniXNU-sheng sheng-bluetooth-runtime.patch): mount BlueTool,
++	 * patched bluetoothd, and QcaBTType0.dylib over /usr/sbin and /usr/lib so stock launchd
++	 * jobs and dyld lookup remain unchanged. */
 +	uint32_t bluetooth_enabled = 0;
 +	if (PE_parse_boot_argn("bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
 +		static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";
