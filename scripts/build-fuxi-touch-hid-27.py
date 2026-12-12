@@ -150,7 +150,6 @@ def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    # round 70: -Os for every board object; the iris VPU code (~100 KiB) no longer fit below the collection data at -O2
     cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
     if is_cpp:
         cmd += ['-Wno-c99-designator', '-Wno-reorder-init-list',
@@ -254,7 +253,7 @@ def main():
     # 72 px (24 pt) horizontal back-swipe edge, 96 px (32 pt, ~5.8 mm) vertical Home/Control-Center edge.
     nhi_src_text = (sheng_hid_refer / 'NativeHidInput.cpp').read_text()
     old_edge = 'static const int32_t kEdgeX=48*65536/3048,kEdgeY=48*65536/2032;'
-    new_edge = 'static const int32_t kEdgeX=72*65536/1080,kEdgeY=96*65536/2400;'  # Mrioosts e27f9ab: 24 pt back edge, 32 pt Home edge
+    new_edge = 'static const int32_t kEdgeX=72*65536/1080,kEdgeY=96*65536/2400;'
     require(old_edge in nhi_src_text, 'NativeHidInput.cpp missing expected kEdgeX/kEdgeY line')
     staged_nhi = OUT / 'NativeHidInput.cpp'
     staged_nhi.write_text(nhi_src_text.replace(old_edge, new_edge, 1))
@@ -312,6 +311,7 @@ def main():
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiButtonProbe.cpp', OUT / 'FuxiButtonProbe.o', extra=['-I', pkg], is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiHapticsProbe.cpp', OUT / 'FuxiHapticsProbe.o', extra=['-I', pkg], is_cpp=True)
     # Panel brightness (DSI DCS, boot-arg backlight=1): the service's static initializer runs from FuxiBacklightProbe between
     # preModLoad and postModLoad, so it is taken out of __mod_init_func and made global, as for NativeHidInput.
     compile_from_record(cxx_rec, pkg / 'FuxiBacklight.cpp', OUT / 'FuxiBacklight.o', extra=['-I', pkg], is_cpp=True)
@@ -335,38 +335,53 @@ def main():
     wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                  text=True).splitlines() if line.startswith('OBJ ')]
 
-    # Audio DSP and battery (docs/zh/porting/power sections 2 and 4; UniXNU-sheng sources, fuxi's 0x6080000 ADSP carveout as on iOS 17):
-    # adsp=2 starts the DSP, GLINK and the PMIC GLINK battery manager; ShengBattery is an IOPMPowerSource registered late.
+    # ADSP + PMIC GLINK Battery + Audio (AdspProbe.cpp default adsp=2; BatteryProbe.cpp; AudioProbe.cpp default audio=3).
+    # ShengBattery and ShengAudioService register their IOKit subclasses late between preModLoad and postModLoad.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
-    adsp_objects = []
-    for stem in ('AdspProbe', 'BatteryProbe', 'AudioProbe', 'FuxiHaptics'):
-        compile_from_record(cxx_rec, pkg / (stem + '.cpp'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=True)
-        adsp_objects.append(OUT / (stem + '.o'))
+    compile_from_record(cxx_rec, pkg / 'AdspProbe.cpp', OUT / 'AdspProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'BatteryProbe.cpp', OUT / 'BatteryProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', OUT / 'ShengBattery.o', OUT / 'ShengBattery.late.o'])
-    adsp_objects.append(OUT / 'ShengBattery.late.o')
-    # audio (iOS 17 fuxi port: CS35L41 amplifiers): the audio service registers late, as ShengBattery
+    compile_from_record(cxx_rec, pkg / 'AudioProbe.cpp', OUT / 'AudioProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'ShengAudioService.cpp', OUT / 'ShengAudioService.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
-    adsp_objects.append(OUT / 'ShengAudioService.late.o')
-    for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'ShengBattmgr', 'ShengChargeAuth',
-                 'ShengGpr', 'ShengAudioReach', 'FuxiCs35l41', 'FuxiAudioRt', 'GeniI2c'):
-        compile_from_record(c_rec, pkg / (stem + '.c'), OUT / (stem + '.o'), extra=adsp_inc, is_cpp=False)
-        adsp_objects.append(OUT / (stem + '.o'))
-    # USB-C owner: ShengBattery.cpp imports qcom_dwc3_vbus and the qcom_ucsi_* family as
-    # weak_import, but nothing in this fork builds drivers/QcomDwc3 (the upstream flow
-    # links libFuxiUsb.a from it), so the final kernel link reported every one of them
-    # missing. Compile the UCSI stubs, which answer "nothing on the cable", into this
-    # archive so the imports resolve.
-    compile_from_record(c_rec, pkg / 'FuxiUcsiStubs.c', OUT / 'FuxiUcsiStubs.o', extra=adsp_inc, is_cpp=False)
-    adsp_objects.append(OUT / 'FuxiUcsiStubs.o')
-
-    # the firmware reader goes through the VFS: BSD flags
-    bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+    compile_from_record(cxx_rec, pkg / 'FuxiCameraProbe.cpp', OUT / 'FuxiCameraProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', OUT / 'FuxiCameraService.late.o'])
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
-    adsp_objects.append(OUT / 'AdspFirmware.o')
+    adsp_battery_objects = [
+        OUT / 'AdspProbe.o',
+        OUT / 'BatteryProbe.o',
+        OUT / 'ShengBattery.late.o',
+        OUT / 'AudioProbe.o',
+        OUT / 'ShengAudioService.late.o',
+        OUT / 'FuxiCameraProbe.o',
+        OUT / 'FuxiCameraService.late.o',
+        OUT / 'AdspFirmware.o',
+    ]
+    for src in (
+        pkg / 'FatVolume.c',
+        pkg / 'QcomGlink.c',
+        pkg / 'QcomMdt.c',
+        pkg / 'QcomQmp.c',
+        pkg / 'QcomQrtr.c',
+        pkg / 'QcomSmem.c',
+        pkg / 'QcomSmp2p.c',
+        pkg / 'ShengQrtr.c',
+        pkg / 'ShengBattmgr.c',
+        pkg / 'ShengChargeAuth.c',
+        pkg / 'GeniI2c.c',
+        pkg / 'FuxiCs35l41.c',
+        pkg / 'ShengGpr.c',
+        pkg / 'ShengAudioReach.c',
+        pkg / 'FuxiAudioRt.c',
+    ):
+        dst = OUT / (src.stem + '.o')
+        compile_from_record(c_rec, src, dst, extra=adsp_inc, is_cpp=False)
+        adsp_battery_objects.append(dst)
 
     # Video (round 70): sheng's QcomIris (the SM8550 iris VPU, the same block on fuxi), its decoder device and VideoToolbox's
     # paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.
@@ -385,54 +400,23 @@ def main():
          '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp', OUT / 'VtParavirt.o', OUT / 'VtParavirt.late.o'])
     video_objects += [OUT / 'VideoProbe.o', OUT / 'VideoToolboxProbe.o', OUT / 'IrisMedia.o', OUT / 'VtHost.o', OUT / 'VtParavirt.late.o']
 
-    # Bluetooth (round 72): UniXNU/QcaBluetooth (Linux btqca over the QUP2 SE6 GENI UART) and sheng's BluetoothProbe; fuxi uses the same
-    # WCN7850 pins and serial engine (iOS 17 FuxiBluetooth.cpp). Firmware hmtbtfw20.tlv / hmtnv20.* from fuxi's BTFM partition, Data addon firmware/qca.
-    qbt = DEVICE / 'drivers/QcaBluetooth'
-    require((qbt / 'include/qbt.h').is_file(), f'missing {qbt}/include/qbt.h (QcaBluetooth)')
-    bt_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qca-bluetooth.py'),
-        str(qbt), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
-    bt_inc = ['-I', pkg, '-I', qbt / 'include', '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
-    # Haptics and USB: FuxiHaptics.cpp (built by the 'FuxiHaptics' stem below) owns
-    # the driver and now defines native_haptics_stats itself; compiling the retired
-    # FuxiHapticsProbe.cpp as well produced 46 duplicate symbols. UsbProbe.cpp is
-    # deliberately NOT compiled either: it is the QcomDwc3 entry point and pulls in
-    # the whole libFuxiUsb.a surface this fork does not build, so fuxi_usb_probe is a
-    # no-op in FuxiUcsiStubs.c instead.
+    # Bluetooth (UniXNU/QcaBluetooth over QUP2 SE6 GENI UART14 + SM8550 Sm8550Gcc/GeniUart/QupDma):
+    # resolved from the assembled tree (board.toml component "QcaBluetooth"), matching Ath12kWifi.
+    qbt_dir = Path(os.environ.get('QCA_BLUETOOTH_DIR') or ROOT / 'drivers/QcaBluetooth')
+    require((qbt_dir / 'include/qbt.h').is_file(), f'missing {qbt_dir}/include/qbt.h (QcaBluetooth)')
+    plat_dir = ROOT / 'kits/Sm8550Platform'
+    bt_objects = [
+        Path(line.split(' ', 1)[1])
+        for line in subprocess.check_output(
+            [sys.executable, str(DEVICE / 'scripts/build-qca-bluetooth.py'),
+             str(qbt_dir), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)],
+            timeout=3600, text=True,
+        ).splitlines()
+        if line.startswith('OBJ ')
+    ]
+    bt_inc = ['-I', pkg, '-I', qbt_dir / 'include', '-I', plat_dir, '-I', ROOT / 'kits/ArmSmmu4K', '-Wno-error', '-w']
     compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
-    bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c: built by build-sheng-source-storage.py
-
-    # Baseband (Stage 7: proven iOS 17 Kerfand ceb99ca FuxiModem + fuxi_ipa + COACHZ bridge;
-    # dormant unless boot-arg fuxi-modem=1 (survey) or fuxi-modem=15 (bring-up) is set).
-    FUXI_MODEM_CONST_TO_DATA = {
-        'FuxiModemProbe', 'FuxiModemRmtfs', 'FuxiModemTftp', 'ModemGlink', 'modem_qrtr',
-        'fuxi_modem', 'fuxi_ipa', 'FuxiModemFirmware', 'FuxiRpmhCorner', 'FuxiModemStubs', 'coachz_baseband',
-    }
-    def modem_const_to_data(stem, obj):
-        if stem in FUXI_MODEM_CONST_TO_DATA:
-            tmp = Path(str(obj) + '.r.o')
-            run(['xcrun', 'ld', '-r', '-arch', 'arm64e',
-                 '-rename_section', '__DATA', '__const', '__DATA', '__data', str(obj), '-o', str(tmp)])
-            tmp.replace(obj)
-    modem_inc = ['-I', pkg, '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os', '-Wno-error', '-w']
-    modem_objects = []
-    for src_name in ('FuxiModemProbe.cpp', 'FuxiModemRmtfs.cpp', 'FuxiModemTftp.cpp', 'coachz_baseband.cpp'):
-        src_p = pkg / src_name
-        dst = OUT / (src_p.stem + '.o')
-        compile_from_record(cxx_rec, src_p, dst, extra=modem_inc, is_cpp=True)
-        modem_const_to_data(src_p.stem, dst)
-        if src_p.stem == 'coachz_baseband':
-            late = OUT / 'coachz_baseband.late.o'
-            run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-                 '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp', dst, late])
-            dst = late
-        modem_objects.append(dst)
-    for src_name in ('ModemGlink.c', 'modem_qrtr.c', 'fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c', 'FuxiRpmhCorner.c', 'FuxiModemStubs.c'):
-        src_p = pkg / src_name
-        dst = OUT / (src_p.stem + '.o')
-        rec = bsd_rec if src_name in ('fuxi_modem.c', 'fuxi_ipa.c', 'FuxiModemFirmware.c') else c_rec
-        compile_from_record(rec, src_p, dst, extra=modem_inc, is_cpp=False)
-        modem_const_to_data(src_p.stem, dst)
-        modem_objects.append(dst)
+    bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c is built by build-sheng-source-storage.py
 
     c_objects = []
     for src in (
@@ -455,14 +439,14 @@ def main():
         OUT / 'HidInputProbe.o',
         OUT / 'FuxiTouchProbe.o',
         OUT / 'FuxiButtonProbe.o',
+        OUT / 'FuxiHapticsProbe.o',
         OUT / 'FuxiBacklight.late.o',
         OUT / 'FuxiBacklightProbe.o',
         *c_objects,
         *wifi_objects,
-        *adsp_objects,
+        *adsp_battery_objects,
         *video_objects,
         *bt_objects,
-        *modem_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
