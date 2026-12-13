@@ -60,6 +60,17 @@ jobs:
           repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
+      # kits/XnuPrelink comes from UniXNU/XnuPrelink through .gitmodules. Our fork adds
+      # UNIXNU_KLD_SLACK, which widens the native __KLD window so the modem + USB
+      # segments fit between __TEXT_EXEC and __DATA.va. Swap just this directory.
+      - name: use the patched XnuPrelink
+        run: |
+          rm -rf UniXNU/kits/XnuPrelink
+          git clone --depth 1 https://github.com/mjq-3/XnuPrelink UniXNU/kits/XnuPrelink
+          grep -q UNIXNU_KLD_SLACK UniXNU/kits/XnuPrelink/fileset_layout.py || {
+            echo 'XnuPrelink patch missing: UNIXNU_KLD_SLACK not found' >&2; exit 1; }
+          python3 -c "import ast,sys; ast.parse(open('UniXNU/kits/XnuPrelink/fileset_layout.py').read())"
+          echo 'XnuPrelink patched: UNIXNU_KLD_SLACK available'
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
@@ -335,6 +346,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         env:
+          UNIXNU_KLD_SLACK: "4194304"
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
           GITHUB_TOKEN: ${{ github.token }}
