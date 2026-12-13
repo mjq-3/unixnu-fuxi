@@ -61,6 +61,7 @@ struct bb_tx { uint32_t local_port, node, port, len; uint8_t *data; };
 static IOLock *bb_lock;
 static thread_call_t bb_complete_call;
 static struct cbq_bridge *bb_qmux_heap;
+static void bb_nas_relay_alloc(void);   // NAS relay tables, allocated with the other bridge buffers
 #define bb_qmux (*bb_qmux_heap)
 static struct cbs_device *bb_sahara_heap;
 #define bb_sahara (*bb_sahara_heap)
@@ -122,7 +123,7 @@ static int bb_uim_poll_at;      /* next poll, ms */
 static int bb_uim_poll_count;   /* polls sent */
 static int bb_uim_ready;        /* an answer has said app 7 */
 static void bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t len);
-static void bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t len);
+static void bb_reset_detected(void);
 
 // The radio, asked for over DMS and NAS (coachz_bb_nas_probe.h). Three read-only requests: whether the radio is
 // on, whether it has registered, and how strong the signal is. Nothing else asks them: the bridge forwards what
@@ -194,6 +195,7 @@ static void bb_init(void)
   bb_lock = IOLockAlloc();
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
   cbq_init(&bb_qmux);
+  bb_nas_relay_alloc();
   bb_esim_in = static_cast<uint8_t *>(IOMallocData(BB_ESIM_BYTES));
   bb_esim_resp = static_cast<uint8_t *>(IOMallocData(BB_ESIM_BYTES));
   cbe_init(&bb_esim, bb_esim_in, bb_esim_in ? BB_ESIM_BYTES : 0,
@@ -308,9 +310,13 @@ static void bb_trace_frame(const char *dir, uint32_t channel, const uint8_t *fra
   if (len >= CBQ_HDR + 7u && frame[0] == 1u) bb_trace(dir, channel, frame[4], frame[5], frame + CBQ_HDR, len - CBQ_HDR);
 }
 
+static void bb_radio_note(const uint8_t *sdu, uint32_t n);
 static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
 {
   if (channel == CBH_QMUX1 || channel == CBH_QMUX2) bb_trace_frame("to-host", channel == CBH_QMUX1 ? 1u : 2u, data, len);
+  // 12-11: every NAS frame CommCenter gets (relayed or not) keeps the radio summary current.
+  if ((channel == CBH_QMUX1 || channel == CBH_QMUX2) && len >= CBQ_HDR + 7u && data[0] == 1u && data[4] == CBN_SVC_NAS)
+    bb_radio_note(data + CBQ_HDR, len - CBQ_HDR);
   bb_channel *c = &bb_ch[channel];
   uint8_t *copy = len && len <= BB_FRAME_MAX ? static_cast<uint8_t *>(IOMallocData(len)) : nullptr;
   if (!copy || c->count == BB_QUEUE) {
@@ -444,6 +450,13 @@ static void bb_queue_tx(uint32_t local_port, uint32_t node, uint32_t port, const
   bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = { local_port, node, port, len, copy };
   bb_dms2e_note("enqueue", local_port, data, len, 0);
   const uint32_t slot = local_port - CBQ_PORT_BASE;
+  /* 12-11 (xigua CommCenterAbpReset.inc): an upper-layer DMS Set Operating Mode 4 is a reset. */
+  if (slot < CBQ_MAX_CLIENTS && bb_qmux.client[slot].used && bb_qmux.client[slot].channel != CBQ_INTERNAL &&
+      bb_qmux.client[slot].service == 0x2u && len >= 7u && data[0] == 0x02 && (data[3] | data[4] << 8) == 0x002eu) {
+    uint32_t mlen = 0;
+    const uint8_t *m = cbd_find(data, len, 0x01, &mlen);
+    if (m && mlen >= 1u && m[0] == 4) bb_reset_detected();
+  }
   if (slot < CBQ_MAX_CLIENTS && bb_qmux.client[slot].used && bb_qmux.client[slot].channel == CBQ_INTERNAL) {
     bb_trace("int-tx", 0, bb_qmux.client[slot].service, bb_qmux.client[slot].cid, data, len);
   } else if (slot < CBQ_MAX_CLIENTS && bb_qmux.client[slot].used) {
@@ -476,6 +489,9 @@ static uint8_t bb_lpm_pending, bb_lpm_step;
 /* Without ABM nothing opens the sahara channel, so the handshake above would never run and its QMI could not be
    checked. This runs it once, on the bridge's own first DMS answer, when the boot argument asks for it. */
 static uint8_t bb_lpm_once, bb_lpm_tried;
+/* 12-11: sheng-bb-lpm=2 asks for online (mode 0) instead of low power, so a run without CommCenter can show whether an
+   online radio alone stops the modem (CommCenter-on runs died 60-122 s in; CommCenter-off runs never went online). */
+static uint8_t bb_lpm_online;
 static uint32_t bb_lpm_txn = 0x4c00;
 static void bb_lpm_send(void)
 {
@@ -489,15 +505,123 @@ static void bb_lpm_send(void)
   if (bb_lpm_step == 0) {
     n = cbd_request(sdu, bb_lpm_txn, BB_DMS_GET_MODE, 0);
   } else {
-    const uint8_t low_power = 1;
+    const uint8_t low_power = bb_lpm_online ? 0 : 1;
     n = cbd_request(sdu, bb_lpm_txn, BB_DMS_SET_MODE, cbd_tlv(sdu + 7, sizeof sdu - 7u, 0x01, &low_power, 1));
   }
   bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_dms_slot, server->node, server->port, sdu, n);
 }
+// ------------------------------------------------------------------ bootstage from the modem (bb_lock held; the thread call takes it)
+// 12-11, ported from breezeczz/unixnu-xigua (BSD-2-Clause-Patent: kernel/modem/wds-bridge/baseband/CommCenterBootState.inc,
+// XiguaBasebandBootState.h, CommCenterAbpReset.inc, coachz_baseband.cpp). Antigravity checked the completed value on 24A446:
+// the property is 0 from start(), becomes 3 once the modem's own DMS reports a running operating mode (0-3, 6, 7), and the
+// first 3 sends the alive message 0xe3ff8001 on AppleBaseband. Every change also goes out as 0xe3ff8100 on the PCI control.
+// An upper-layer DMS Set Operating Mode 4 (reset) drops the property to 0 and sends 0xe3ff8000; the polls run again until a
+// running answer comes back. The fixed 2 that start() used to publish was never confirmed by the modem.
+static const uint32_t kBbMsgCtrlEvent = 0xe3ff8100u, kBbMsgResetDetected = 0xe3ff8000u, kBbMsgAliveDetected = 0xe3ff8001u;
+struct bb_stage_event { uint32_t error_type; uint32_t pad; uint64_t arg1; uint64_t arg2; };
+static IOService *bb_ctrl_service;     /* AppleBasebandPCIControl: owns the "bootstage" property */
+static IOService *bb_base_service;     /* AppleBaseband: the reset-detection clients listen here */
+static uint32_t bb_stage;              /* 0 until the modem reports running, then 3 */
+static uint8_t bb_stage_resetting;     /* a reset began and the modem has not reported running since (xigua bb_abp_reset.pending) */
+static uint32_t bb_stage_txn = 0x5a00u, bb_stage_polls;
+static thread_call_t bb_stage_call;
+static const uint32_t kBbStagePollMs = 1000u, kBbStagePollLimit = 120u;
+static void bb_stage_arm(uint32_t ms);
+/* The interest messages go out from a thread call, never under bb_lock: xigua sends them only after IOLockUnlock(bb_lock),
+   so an IOKit interest handler that calls back into the bridge cannot deadlock on it (Antigravity 12-11 13:01). */
+enum { kBbPostCtrl = 1u, kBbPostAlive = 2u, kBbPostReset = 4u };
+static volatile UInt32 bb_stage_msgs;
+static thread_call_t bb_stage_msg_call;
+static void bb_stage_msg_send(thread_call_param_t, thread_call_param_t)
+{
+  const UInt32 bits = OSBitAndAtomic(0u, &bb_stage_msgs);
+  if ((bits & kBbPostReset) && bb_base_service) bb_base_service->messageClients(kBbMsgResetDetected);
+  if ((bits & kBbPostCtrl) && bb_ctrl_service) {
+    struct bb_stage_event ev = { 0, 0, bb_stage, 0 };
+    bb_ctrl_service->messageClients(kBbMsgCtrlEvent, &ev, sizeof ev);
+  }
+  if ((bits & kBbPostAlive) && bb_base_service) bb_base_service->messageClients(kBbMsgAliveDetected);
+}
+static void bb_stage_post(UInt32 bits)
+{
+  OSBitOrAtomic(bits, &bb_stage_msgs);
+  if (bb_stage_msg_call) thread_call_enter(bb_stage_msg_call);
+}
+static void bb_stage_publish(void)
+{
+  if (!bb_ctrl_service) return;
+  OSNumber *n = OSNumber::withNumber(uint64_t(bb_stage), 32);
+  if (n) { bb_ctrl_service->setProperty("bootstage", n); n->release(); }
+  bb_stage_post(kBbPostCtrl);
+}
+static void bb_stage_set(uint32_t stage)
+{
+  if (stage == bb_stage) return;
+  const uint32_t before = bb_stage;
+  bb_stage = stage;
+  if (stage == 3) bb_stage_resetting = 0;
+  bb_stage_publish();
+  printf("COACHZ baseband: bootstage %u -> %u t %u\n", before, stage, bb_now_ms());
+  if (stage == 3) bb_stage_post(kBbPostAlive);
+}
+static void bb_reset_detected(void)
+{
+  printf("COACHZ baseband: reset requested by the upper layer: bootstage back to 0, reset detected t %u\n", bb_now_ms());
+  bb_stage_resetting = 1;
+  bb_stage_set(0);
+  bb_stage_post(kBbPostReset);
+  bb_stage_polls = 0;
+  bb_stage_arm(kBbStagePollMs);
+}
+// One DMS Get Operating Mode on the bridge's own client; its answer is taken by bb_lpm_answer through bb_stage_txn.
+static void bb_stage_poll(void)
+{
+  const struct cbq_server *server = cbq_server_find(&bb_qmux, BB_DMS);
+  if (!server) return;
+  if (bb_dms_slot < 0) bb_dms_slot = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, BB_DMS);
+  if (bb_dms_slot < 0) return;
+  uint8_t sdu[16];
+  bb_stage_txn++;
+  const uint32_t n = cbd_request(sdu, bb_stage_txn, BB_DMS_GET_MODE, 0);
+  bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_dms_slot, server->node, server->port, sdu, n);
+}
+static void bb_stage_tick(thread_call_param_t, thread_call_param_t)
+{
+  if (!bb_ctrl_service || bb_stage == 3) return;
+  IOLockLock(bb_lock);
+  bb_stage_poll();
+  IOLockUnlock(bb_lock);
+  if (++bb_stage_polls < kBbStagePollLimit) bb_stage_arm(kBbStagePollMs);
+  else printf("COACHZ baseband: bootstage polls stopped at stage %u after %u polls\n", bb_stage, bb_stage_polls);
+}
+static void bb_stage_arm(uint32_t ms)
+{
+  if (!bb_stage_call) bb_stage_call = thread_call_allocate(bb_stage_tick, nullptr);
+  if (!bb_stage_call) return;
+  uint64_t deadline;
+  clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(bb_stage_call, deadline);
+}
+static void bb_stage_answer(const uint8_t *sdu, uint32_t n)
+{
+  uint32_t len = 0;
+  const uint8_t *mode = cbd_find(sdu, n, 0x01, &len);
+  const uint32_t error = cbd_error(sdu, n);
+  if (error || !mode || len < 1u) {
+    printf("COACHZ baseband: bootstage poll: no operating mode (error 0x%x) t %u\n", error, bb_now_ms());
+    return;
+  }
+  const uint8_t m = mode[0];
+  if (m == 4 || m == 5) { bb_stage_set(0); return; }          // resetting or shutting down
+  if (m <= 3 || m == 6 || m == 7) bb_stage_set(3);             // the firmware runs
+  printf("COACHZ baseband: bootstage poll: operating mode %u, stage %u t %u\n", m, bb_stage, bb_now_ms());
+}
+
 // An answer on the bridge's DMS client: 1 when it was one.
 static int bb_lpm_answer(uint32_t dst_port, const uint8_t *sdu, uint32_t n)
 {
   if (bb_dms_slot < 0 || dst_port != CBQ_PORT_BASE + (uint32_t)bb_dms_slot) return 0;
+  if (n >= 7u && sdu[0] == 0x02 && cbd_rd16(sdu + 1) == bb_stage_txn) { bb_stage_answer(sdu, n); return 1; }
   /* Not our transaction: this client is shared with the radio probe (bb_radio_step), which asks its own question on
      the same DMS client, so an answer that is not ours has to fall through to that probe. The reference has this
      client to itself and may swallow anything, which is why its return value here cannot be copied as it stands. */
@@ -613,9 +737,281 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu);
 
+// 12-11, ported from breezeczz/unixnu-xigua (BSD-2-Clause-Patent, CommCenterNasState.inc): cc9's NAS Register Indications
+// carry Apple-private TLVs (0xa0, 0xd0, 0xd1) and the modem's NAS stopped answering.
+// Filter Apple-private notification TLVs from NAS Register Indications (0x03)
+// if a request ever bypasses the shared multiplexer before control admission.
+static bool bb_nas_handle_register(const cbq_result &r, const uint8_t *&sdu, unsigned &bytes)
+{
+    if (r.service != 3u || bytes < 7 || sdu[0] != 0 ||
+        cbd_rd16(sdu + 3) != 3u || cbd_rd16(sdu + 5) != bytes - 7 ||
+        !cbd_sdu_ok(sdu, bytes))
+        return false;
+
+    static uint8_t translated[256];
+    uint8_t seen[32] = {};
+    unsigned used = 7;
+    for (unsigned at = 7; at < bytes;) {
+        const unsigned type = sdu[at];
+        const unsigned size = cbd_rd16(sdu + at + 1);
+        if (seen[type / 8] & (1u << (type % 8))) return false;
+        seen[type / 8] |= static_cast<uint8_t>(1u << (type % 8));
+        if ((type >= 0x10 && type <= 0x20 && type != 0x11 && type != 0x16 && size == 1) ||
+            (type == 0x21 && size == 2)) {
+            const unsigned count = cbd_tlv(translated + used, sizeof(translated) - used,
+                                           type, sdu + at + 3, size);
+            if (!count) return false;
+            used += count;
+        }
+        at += 3 + size;
+    }
+    if (bytes > 7 && used == 7) {
+        const unsigned n = cbq_private_answer(sdu, r.service, r.cid, CBQ_ERR_NOT_SUPPORTED,
+                                              nullptr, 0, bb_out, sizeof bb_out);
+        if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+        static unsigned dropped_only_private;
+        if (dropped_only_private++ < 16)
+            printf("COACHZ NAS state: private-only register events cid=%u txn=%u bytes=%u\n",
+                   r.cid, cbd_rd16(sdu + 1), bytes);
+        return true;
+    }
+    if (used >= bytes) return false;
+    memcpy(translated, sdu, 7);
+    cbq_wr16(translated + 5, used - 7);
+    static unsigned filtered;
+    if (filtered++ < 16) printf("COACHZ NAS state: register events cid=%u txn=%u private TLVs removed, %u -> %u bytes\n",
+                                r.cid, cbd_rd16(sdu + 1), bytes, used);
+    bytes = used;
+    sdu = translated;
+    return false;
+}
+
+/* ---- NAS relay (12-11) -----------------------------------------------------------------------------
+ *
+ * cc8..cc10: iOS 27 CommCenter opens 30+ NAS clients; the modem's NAS answered the first ~10 requests of the first
+ * 8 clients and then stopped for good (no answers, no RESUME_TX on its port). breezeczz/unixnu-xigua
+ * (CommCenterNasState.inc, BSD-2-Clause-Patent) gives the reason -- "iOS 27 CommCenter's 16+ concurrent NAS clients
+ * exhaust MPSS QMI_NAS client slots" -- and keeps at most two NAS clients of its own on the modem, one per
+ * subscription. Its source needs a header that is not public (QcomModemServiceState.h), so this is the same design,
+ * reduced: every host NAS request goes out on the owner client of the host client's subscription with a relay
+ * transaction id, and the answer comes back to the host with its own id. Bind Subscription (0x45) and Register
+ * Indications (0x03) are per client on the modem, so they are answered here: 0x45 records the host client's
+ * subscription, 0x03 enables on the owner what any host enabled (never disables). Indications on an owner go to
+ * every host NAS client of that subscription. */
+static uint32_t bb_nas_relay_on = 1;   // fuxi-nas-relay=0 sends every host NAS request on its own client again
+static int bb_nas_owner[2] = { -1, -1 };
+static uint8_t bb_nas_owner_bound[2];
+static uint8_t bb_nas_host_sub[CBQ_MAX_CLIENTS], bb_nas_host_sub_cid[CBQ_MAX_CLIENTS];
+static uint8_t bb_nas_reg_on[2][0x22];
+struct bb_nas_relay_entry { uint16_t relay_txn, host_txn, msg, slot; uint32_t sent_ms; uint8_t used, cid; };
+// On the heap (bb_nas_relay_alloc): the prelinker refuses a larger __DATA for this kext (190036f build-34).
+#define BB_NAS_RELAYS 64u
+static struct bb_nas_relay_entry *bb_nas_relays;
+static uint8_t *bb_nas_buf;   // 4096 bytes, one relayed request or answer at a time (under bb_lock)
+static uint16_t bb_nas_relay_serial = 0x9000u;
+static uint32_t bb_nas_relayed, bb_nas_relay_answered, bb_nas_relay_expired, bb_nas_relay_unknown, bb_nas_relay_local;
+
+static void bb_nas_relay_alloc(void)
+{
+  bb_nas_relays = static_cast<struct bb_nas_relay_entry *>(IOMallocZeroData(BB_NAS_RELAYS * sizeof(struct bb_nas_relay_entry)));
+  bb_nas_buf = static_cast<uint8_t *>(IOMallocData(4096));
+  if (!bb_nas_relays || !bb_nas_buf) { bb_nas_relay_on = 0; printf("COACHZ nas-relay: no memory, off\n"); }
+}
+
+static unsigned bb_nas_sub_of(uint32_t slot)
+{
+  return (slot < CBQ_MAX_CLIENTS && bb_nas_host_sub_cid[slot] == bb_qmux.client[slot].cid) ? bb_nas_host_sub[slot] : 0u;
+}
+
+static uint16_t bb_nas_next_txn(void)
+{
+  if (++bb_nas_relay_serial < 0x9000u) bb_nas_relay_serial = 0x9000u;
+  return bb_nas_relay_serial;
+}
+
+static int bb_nas_owner_get(unsigned sub, const struct cbq_server *nas)
+{
+  if (sub > 1u) return -1;
+  if (bb_nas_owner[sub] < 0) {
+    bb_nas_owner[sub] = cbq_client_alloc(&bb_qmux, CBQ_INTERNAL, CBN_SVC_NAS);
+    if (bb_nas_owner[sub] < 0) return -1;
+    printf("COACHZ nas-relay: owner for subscription %u is slot %d (port 0x%x)\n", sub, bb_nas_owner[sub],
+           CBQ_PORT_BASE + (uint32_t)bb_nas_owner[sub]);
+  }
+  if (!bb_nas_owner_bound[sub]) {
+    // Bind Subscription (0x45), TLV 0x01: 0 primary, 1 secondary; it goes out before anything else on this client.
+    const uint16_t txn = bb_nas_next_txn();
+    const uint8_t bind[11] = { 0, (uint8_t)txn, (uint8_t)(txn >> 8), 0x45, 0, 4, 0, 0x01, 1, 0, (uint8_t)sub };
+    bb_queue_tx(CBQ_PORT_BASE + (uint32_t)bb_nas_owner[sub], nas->node, nas->port, bind, sizeof bind);
+    bb_nas_owner_bound[sub] = 1;
+  }
+  return bb_nas_owner[sub];
+}
+
+static void bb_nas_answer_local(const struct cbq_result &r, const uint8_t *sdu)
+{
+  const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0u, nullptr, 0, bb_out, sizeof bb_out);
+  if (n) bb_push(r.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, n);
+  ++bb_nas_relay_local;
+}
+
+static void bb_nas_relay_expire(uint32_t now)
+{
+  for (uint32_t i = 0; i < BB_NAS_RELAYS; i++) {
+    struct bb_nas_relay_entry &e = bb_nas_relays[i];
+    if (e.used && now - e.sent_ms > 30000u) { e.used = 0; ++bb_nas_relay_expired; }
+  }
+}
+
+// A host NAS request (type 0). Returns 1 when it was answered here or relayed.
+static int bb_nas_relay_request(const struct cbq_result &r, const uint8_t *sdu)
+{
+  if (r.service != CBN_SVC_NAS || r.len < 7 || r.len > 1024u || sdu[0] != 0 || cbd_rd16(sdu + 5) != r.len - 7) return 0;
+  const struct cbq_server *nas = cbq_server_find(&bb_qmux, CBN_SVC_NAS);
+  const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+  if (!nas || slot >= CBQ_MAX_CLIENTS) return 0;
+  const uint32_t message = cbd_rd16(sdu + 3);
+  if (message == 0x45u) {
+    uint32_t len = 0;
+    const uint8_t *v = cbd_find(sdu, r.len, 0x01u, &len);
+    bb_nas_host_sub[slot] = (v && len == 1u && v[0] == 1u) ? 1u : 0u;
+    bb_nas_host_sub_cid[slot] = r.cid;
+    bb_nas_answer_local(r, sdu);
+    static unsigned binds;
+    if (binds++ < 24) printf("COACHZ nas-relay: cid %u bound to subscription %u (answered here)\n", r.cid, bb_nas_host_sub[slot]);
+    return 1;
+  }
+  const unsigned sub = bb_nas_sub_of(slot);
+  const int owner = bb_nas_owner_get(sub, nas);
+  if (owner < 0) return 0;
+  const uint32_t now = bb_now_ms();
+  bb_nas_relay_expire(now);
+  if (message == 0x03u) {
+    // Enable on the owner what this host enables and the owner does not have yet; standard TLVs only.
+    uint8_t req[96];
+    uint32_t used = 7;
+    for (uint32_t at = 7; at + 3u <= r.len;) {
+      const uint32_t type = sdu[at], size = cbd_rd16(sdu + at + 1);
+      if (at + 3u + size > r.len) break;
+      const uint8_t *v = sdu + at + 3;
+      const bool standard = (type >= 0x10u && type <= 0x20u && type != 0x11u && type != 0x16u && size == 1u) ||
+                            (type == 0x21u && size == 2u);
+      if (standard && v[0] && !bb_nas_reg_on[sub][type] && used + 3u + size <= sizeof req) {
+        memcpy(req + used, sdu + at, 3u + size);
+        used += 3u + size;
+        bb_nas_reg_on[sub][type] = 1;
+      }
+      at += 3u + size;
+    }
+    if (used > 7u) {
+      const uint16_t txn = bb_nas_next_txn();
+      req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8); req[3] = 0x03; req[4] = 0;
+      cbq_wr16(req + 5, used - 7u);
+      bb_queue_tx(CBQ_PORT_BASE + (uint32_t)owner, nas->node, nas->port, req, used);
+      printf("COACHZ nas-relay: owner %u registers %u more indication TLV(s) for cid %u\n", sub, (used - 7u) / 4u, r.cid);
+    }
+    bb_nas_answer_local(r, sdu);
+    return 1;
+  }
+  struct bb_nas_relay_entry *e = nullptr;
+  for (uint32_t i = 0; i < BB_NAS_RELAYS; i++) if (!bb_nas_relays[i].used) { e = &bb_nas_relays[i]; break; }
+  if (!e) {   // all 64 in flight: the oldest gives way
+    e = &bb_nas_relays[0];
+    for (uint32_t i = 0; i < BB_NAS_RELAYS; i++) if (bb_nas_relays[i].sent_ms < e->sent_ms) e = &bb_nas_relays[i];
+    ++bb_nas_relay_expired;
+  }
+  uint8_t *copy = bb_nas_buf;
+  memcpy(copy, sdu, r.len);
+  const uint16_t txn = bb_nas_next_txn();
+  copy[1] = (uint8_t)txn; copy[2] = (uint8_t)(txn >> 8);
+  *e = { txn, (uint16_t)cbd_rd16(sdu + 1), (uint16_t)message, (uint16_t)slot, now, 1, r.cid };
+  bb_queue_tx(CBQ_PORT_BASE + (uint32_t)owner, nas->node, nas->port, copy, r.len);
+  ++bb_nas_relayed;
+  return 1;
+}
+
+// What an owner client received. Returns 1 when dst_port is an owner's.
+static int bb_nas_owner_rx(uint32_t dst_port, uint32_t node, const uint8_t *sdu, uint32_t size)
+{
+  unsigned sub = 2;
+  for (unsigned i = 0; i < 2; i++) if (bb_nas_owner[i] >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_nas_owner[i]) sub = i;
+  if (sub > 1u) return 0;
+  if (size < 7u || size > 4096u) return 1;
+  if (sdu[0] == 2u) {
+    const uint16_t txn = (uint16_t)cbd_rd16(sdu + 1);
+    for (uint32_t i = 0; i < BB_NAS_RELAYS; i++) {
+      struct bb_nas_relay_entry &e = bb_nas_relays[i];
+      if (!e.used || e.relay_txn != txn) continue;
+      e.used = 0;
+      if (e.slot >= CBQ_MAX_CLIENTS || !bb_qmux.client[e.slot].used || bb_qmux.client[e.slot].cid != e.cid) return 1;
+      uint8_t *back = bb_nas_buf;
+      memcpy(back, sdu, size);
+      back[1] = (uint8_t)e.host_txn; back[2] = (uint8_t)(e.host_txn >> 8);
+      const struct cbq_result h = cbq_from_modem(&bb_qmux, CBQ_PORT_BASE + e.slot, node, back, size, bb_out, sizeof bb_out);
+      if (h.kind == CBQ_TO_HOST && h.len) { bb_push(h.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, h.len); ++bb_nas_relay_answered; }
+      return 1;
+    }
+    ++bb_nas_relay_unknown;   // the owner's own Bind / Register Indications answers, or an expired relay
+    static unsigned own;
+    if (own++ < 12) printf("COACHZ nas-relay: owner %u answer msg 0x%x txn 0x%x error %u\n", sub, cbd_rd16(sdu + 3), txn, cbd_error(sdu, size));
+    return 1;
+  }
+  if (sdu[0] == 4u) {
+    uint32_t sent = 0;
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+      const struct cbq_client *c = &bb_qmux.client[i];
+      if (!c->used || c->service != CBN_SVC_NAS || c->channel == CBQ_INTERNAL || bb_nas_sub_of(i) != sub) continue;
+      const struct cbq_result h = cbq_from_modem(&bb_qmux, CBQ_PORT_BASE + i, node, sdu, size, bb_out, sizeof bb_out);
+      if (h.kind == CBQ_TO_HOST && h.len) { bb_push(h.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, h.len); ++sent; }
+    }
+    static unsigned inds;
+    if (inds++ < 24) printf("COACHZ nas-relay: owner %u indication 0x%x to %u host clients\n", sub, cbd_rd16(sdu + 3), sent);
+  }
+  return 1;
+}
+
 // A request for the modem, with the data port named as this modem has it.
 static void bb_to_modem(const struct cbq_result &r, const uint8_t *sdu)
 {
+  // 12-11, ported from breezeczz/unixnu-xigua (BSD-2-Clause-Patent, coachz_baseband.cpp), cc8: the NAS task stopped answering
+  // after 0x99 and the Apple extensions, and the 0x45 timeout made CommCenter reset the modem.
+  // iOS 27 CommCenter adds NAS requests that the iOS 16 release never sent. The stock MPSS accepts
+  // message 0x99 as one of its own, and its NAS task stops answering every later request.
+  if (r.service==3 && r.len>=7 && sdu[0]==0) {
+    const uint32_t message=cbd_rd16(sdu+3);
+    // The D94AP stack uses these exact extension-only SET forms. The shared
+    // mode, domain and roaming requests remain owned by the modem.
+    const bool vendor_hint = message == 0x33 &&
+      ((r.len == 11 && (sdu[7] == 0xa7 || sdu[7] == 0xa8 || sdu[7] == 0x34)) ||
+       (r.len == 18 && sdu[7] == 0x2e && cbd_rd16(sdu + 8) == 4 && sdu[14] == 0xa4) ||
+       (r.len == 23 && sdu[7] == 0xa5 && cbd_rd16(sdu + 8) == 1 && sdu[11] == 0xa4 &&
+        cbd_rd16(sdu + 12) == 1 && sdu[15] == 0xa6 && cbd_rd16(sdu + 16) == 5));
+    // These Apple NAS extensions have no request or response entries in the
+    // SM8550 NAS IDL. Complete each stock transaction with Not Supported before
+    // handing it to QRTR. The QMI numbers are scoped to NAS.
+    const bool apple_extension = message == 0x5556 || message == 0x5557 ||
+                                 message == 0x5562 || message == 0x5569 ||
+                                 (r.len == 7 && !cbd_rd16(sdu + 5) &&
+                                  (message == 0x0073 || message == 0x0110));
+    if (message == 0x99 || vendor_hint || apple_extension) {
+      const bool already_supported = vendor_hint && r.len == 11 && sdu[7] == 0xa8;
+      const uint32_t n=cbq_private_answer(sdu,r.service,r.cid,already_supported?0:CBQ_ERR_NOT_SUPPORTED,nullptr,0,bb_out,sizeof bb_out);
+      if (n) bb_push(r.channel?CBH_QMUX2:CBH_QMUX1,bb_out,n);
+      static unsigned kept;
+      if (kept++<16) printf("COACHZ baseband: iOS 27 NAS request kept from MPSS message=%x bytes=%u\n",message,r.len);
+      return;
+    }
+    if (bb_nas_relay_on && bb_nas_relay_request(r, sdu)) return;
+    const uint8_t *reg = sdu;
+    unsigned reg_len = r.len;
+    if (bb_nas_handle_register(r, reg, reg_len)) return;
+    if (reg != sdu) {
+      struct cbq_result wire = r;
+      wire.len = reg_len;
+      bb_to_modem(wire, reg);   // the filtered copy passes the filter unchanged
+      return;
+    }
+  }
   if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, r.len);
   bb_sim_request(r, sdu);
   if (bb_esim_enabled && r.service == CBE_SVC_UIM && bb_esim.route_failed) {
@@ -1011,6 +1407,22 @@ static const char *bb_reg_name(uint8_t state)
   }
 }
 
+// 12-11: the modem's own NAS indications (serving system 0x24, signal 0x51) and the answers CommCenter gets keep the
+// radio summary current; the summary used to read only the bridge's own early polls and said "not registered" all run.
+static void bb_radio_note(const uint8_t *sdu, uint32_t n)
+{
+  if (n < 7u || (sdu[0] != CBQ_QMI_INDICATION && sdu[0] != CBQ_QMI_RESPONSE)) return;
+  const uint32_t m = cbd_rd16(sdu + 3);
+  const uint32_t was = bb_radio.reg_state, had = bb_radio.have_serving;
+  if (m == CBN_NAS_GET_SERVING_SYSTEM) {
+    if (cbn_take_serving_system(&bb_radio, sdu, n) && (!had || was != bb_radio.reg_state))
+      printf("COACHZ baseband: the modem says the radio is %s on %u-%u\n", bb_reg_name(bb_radio.reg_state),
+             (unsigned)bb_radio.mcc, (unsigned)bb_radio.mnc);
+  } else if (m == CBN_NAS_GET_SIGNAL_INFO || m == 0x51u) {
+    cbn_take_signal(&bb_radio, sdu, n);
+  }
+}
+
 static void bb_radio_log(void)
 {
   if (bb_radio.have_operating_mode)
@@ -1137,6 +1549,19 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
       cbq_private_answer(sdu, r.service, r.cid, CBE_ERR_NO_MEMORY, nullptr, 0, bb_out, sizeof bb_out);
     if (!n) return 0;
     if (n != CBE_DEFERRED) bb_push(channel, bb_out, n);
+    return 1;
+  }
+  /* 12-11, ported from breezeczz/unixnu-xigua (BSD-2-Clause-Patent, coachz_baseband.cpp): CommCenter's RFS sync is MFSE (0x2c)
+     message 0x0020; answered "nothing to sync" (error 0x1f with TLV 0x11 = 0x1f) it completes, unanswered its 9 s watchdog
+     requests a HardReset ("Remote FSSync Error", cc7). MFSE 0x0800 is answered with success. */
+  if (r.service == 0x2cu && (message == 0x0020u || message == 0x0800u)) {
+    const bool mfse_sync = message == 0x0020u;
+    static const uint8_t kNoSync[7] = { 0x11, 4, 0, 0x1f, 0, 0, 0 };
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, mfse_sync ? 0x1fu : 0u,
+                                          mfse_sync ? kNoSync : nullptr, mfse_sync ? 7u : 0u, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    static uint32_t mfse_seen;
+    if (mfse_seen++ < 8) printf("COACHZ baseband: MFSE message 0x%x answered (%s)\n", message, mfse_sync ? "RFS sync: nothing to sync" : "ok");
     return 1;
   }
   // Carrier bundle files (coachz_bb_data.h): accepted and dropped, each segment acknowledged with the next segment number.
@@ -1724,14 +2149,56 @@ static IOReturn bb_open(IOService *service, task_t task, void *security, UInt32 
   return kIOReturnSuccess;
 }
 
+/* Ready events for ABM: the current bootstage at 1, 3, 8 and 15 s after ABM opens the control client, so a late
+ * interest registration does not miss it (12-11, after Antigravity). The bootstage itself is set by bb_stage_* above. */
+struct bb_abp_event { uint32_t error_type; uint32_t pad; uint64_t arg1; uint64_t arg2; };
+static thread_call_t bb_ctrl_ready_call;
+static uint32_t bb_ctrl_ready_left, bb_ctrl_ready_sent;
+static const uint32_t bb_ctrl_ready_gap_ms[] = {2000, 5000, 7000};   // after the first at 1 s: 3, 8, 15 s
+static void bb_ctrl_ready(thread_call_param_t, thread_call_param_t)
+{
+  IOService *service = bb_ctrl_service;
+  if (!service) return;
+  bb_abp_event ev = { 0, 0, bb_stage, 0 };
+  const IOReturn r = service->messageClients(kBbMsgCtrlEvent, &ev, sizeof ev);
+  bb_ctrl_ready_sent++;
+  printf("COACHZ baseband: PCIControl ready event %u (bootstage %u, message 0x%x) -> 0x%x\n", bb_ctrl_ready_sent, bb_stage, kBbMsgCtrlEvent, r);
+  if (bb_ctrl_ready_left && --bb_ctrl_ready_left && bb_ctrl_ready_call) {
+    const uint32_t n = sizeof bb_ctrl_ready_gap_ms / sizeof bb_ctrl_ready_gap_ms[0];
+    const uint32_t i = n - bb_ctrl_ready_left < n ? n - bb_ctrl_ready_left : n - 1;   // left 3 -> 0, 2 -> 1, 1 -> 2
+    uint64_t deadline;
+    clock_interval_to_deadline(bb_ctrl_ready_gap_ms[i], kMillisecondScale, &deadline);
+    thread_call_enter_delayed(bb_ctrl_ready_call, deadline);
+  }
+}
+
 class AppleBasebandPCIControl : public IOService {
   OSDeclareDefaultStructors(AppleBasebandPCIControl)
 public:
+  bool start(IOService *provider) override
+  {
+    if (!IOService::start(provider)) return false;
+    bb_ctrl_service = this;
+    if (!bb_stage_msg_call) bb_stage_msg_call = thread_call_allocate(bb_stage_msg_send, nullptr);
+    bb_stage = 0;
+    bb_stage_publish();
+    if (!bb_ctrl_ready_call) bb_ctrl_ready_call = thread_call_allocate(bb_ctrl_ready, nullptr);
+    printf("COACHZ baseband: PCIControl bootstage 0, waiting for the modem to report running\n");
+    return true;
+  }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
     static uint32_t seen;
     bb_note_open("AppleBasebandPCIControl", type, &seen);
-    return bb_open<AppleBasebandPCIControlUserClient>(this, t, s, type, p, out);
+    const IOReturn r = bb_open<AppleBasebandPCIControlUserClient>(this, t, s, type, p, out);
+    if (r == kIOReturnSuccess && bb_ctrl_ready_call) {
+      bb_ctrl_ready_left = 4;
+      if (bb_stage != 3) { bb_stage_polls = 0; bb_stage_arm(kBbStagePollMs); }
+      uint64_t deadline;
+      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+      thread_call_enter_delayed(bb_ctrl_ready_call, deadline);
+    }
+    return r;
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out) override { return newUserClient(t, s, type, nullptr, out); }
 };
@@ -1765,6 +2232,11 @@ public:
       bb_boot_image_sent = false;
       bb_flush(CBH_SAHARA);
     }
+    /* 12-11, as xigua does: a successful RESET_MODEM or POWERCYCLE is a reset of the Apple-facing side (bootstage 0,
+       0xe3ff8000, then 3 and 0xe3ff8001 once the modem's DMS reports running), and GET_RESET says 1 while it is pending.
+       On the Fake Boot path ABM resets through these selectors, never through DMS Set Operating Mode 4 (cc7). */
+    if (!result && (selector == CBC_RESET_MODEM || selector == CBC_POWERCYCLE)) bb_reset_detected();
+    if (!result && selector == CBC_GET_RESET && nout >= 1 && bb_stage_resetting) out[0] = 1;
     IOLockUnlock(bb_lock);
     if (result == CBC_UNSUPPORTED) printf("COACHZ baseband: AppleBaseband selector %u unsupported\n", selector);
     for (uint32_t i = 0; i < nout; i++) args->scalarOutput[i] = out[i];
@@ -1786,6 +2258,12 @@ OSDefineMetaClassAndStructors(baseband, IOService)
 class AppleBaseband : public baseband {
   OSDeclareDefaultStructors(AppleBaseband)
 public:
+  bool start(IOService *provider) override
+  {
+    if (!baseband::start(provider)) return false;
+    bb_base_service = this;
+    return true;
+  }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
     /* The one open that told us nothing until now: the PCI control and every channel print, this did not, so a log
@@ -1921,9 +2399,11 @@ extern "C" void coachz_baseband_configure(int (*send)(uint32_t, uint32_t, uint32
   bb_del_client = del_client;
   {
     uint32_t once = 0;
-    if (PE_parse_boot_argn("sheng-bb-lpm", &once, sizeof once) && once) bb_lpm_once = 1;
+    if (PE_parse_boot_argn("sheng-bb-lpm", &once, sizeof once) && once) { bb_lpm_once = 1; bb_lpm_online = once == 2; }
     uint32_t esim = 0;
     if (PE_parse_boot_argn("coachz-esim", &esim, sizeof esim) && esim) bb_esim_enabled = 1;
+    uint32_t relay = 1;
+    if (PE_parse_boot_argn("fuxi-nas-relay", &relay, sizeof relay)) bb_nas_relay_on = relay ? 1u : 0u;
     printf("COACHZ baseband: the eSIM branch is %s (boot-arg coachz-esim%s)\n",
            bb_esim_enabled ? "on" : "off, UIM passes through to the modem", bb_esim_enabled ? "" : " unset");
   }
@@ -2087,7 +2567,9 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
   }
   if (r.kind == CBQ_TO_HOST && r.channel == CBQ_INTERNAL) {
     bb_trace("int-rx", 0, r.service, r.cid, static_cast<const uint8_t *>(body), size);
-    if (bb_ssctl_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_ssctl_slot &&
+    if (r.service == CBN_SVC_NAS && bb_nas_owner_rx(dst_port, src_node, static_cast<const uint8_t *>(body), size)) {
+      /* a relayed NAS answer or indication (bb_nas_relay_request) */
+    } else if (bb_ssctl_slot >= 0 && dst_port == CBQ_PORT_BASE + (uint32_t)bb_ssctl_slot &&
         r.service == CBS_SVC_SSCTL) {
       // The modem's answer to the failure reason request.
       const uint8_t *sdu = static_cast<const uint8_t *>(body);
@@ -2323,6 +2805,16 @@ extern "C" void coachz_baseband_poll(void)
 extern "C" void coachz_baseband_report(unsigned second)
 {
   if (!bb_lock || !bb_published) return;
+  /* fuxi 2026-12-08 (Claude): the full report is ~50 lines (one per offered QMI service). Printed every second it is
+     ~15 KB/s on the USB debug port, and after ~50 min the CDC-ACM endpoint stopped answering ("A device attached to the
+     system is not functioning" on reopen), so SXNU1 REBOOT-FASTBOOT could not be sent. Full report for the first 60 s
+     (bring-up), then every 30 s; coachz-report-every=N overrides the period (1 = the old every-second report). */
+  static unsigned every = 0;
+  if (!every) {
+    unsigned arg = 0;
+    every = PE_parse_boot_argn("coachz-report-every", &arg, sizeof arg) && arg ? arg : 30;
+  }
+  if (second > 60 && second % every) return;
   bb_pdp_report(second);
   IOLockLock(bb_lock);
   uint32_t clients = 0, servers = 0;
