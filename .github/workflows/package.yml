@@ -368,6 +368,28 @@ jobs:
           if len(cmdline) >= 1000:
               raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
           PY
+      - name: verify the tree sees the patched XnuPrelink
+        run: |
+          set -euo pipefail
+          for tree in UniXNU/out/*/*/tree; do
+            [ -d "$tree/kits" ] || continue
+            kit="$tree/kits/XnuPrelink"
+            echo "--- $kit ---"
+            if [ -e "$kit" ]; then
+              resolved=$(readlink -f "$kit")
+              echo "  resolves to: $resolved"
+              if [ -f "$resolved/fileset_layout.py" ]; then
+                echo -n "  UNIXNU_KLD_SLACK present: "
+                grep -c UNIXNU_KLD_SLACK "$resolved/fileset_layout.py" || true
+                echo "  line 115-135:"
+                sed -n '112,135p' "$resolved/fileset_layout.py" | sed 's/^/    /'
+              else
+                echo "  !! fileset_layout.py missing at $resolved"
+              fi
+            else
+              echo "  (does not exist yet; tree not built)"
+            fi
+          done
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
