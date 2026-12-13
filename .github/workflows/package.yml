@@ -339,26 +339,52 @@ jobs:
       # discarded. This step runs after every fetch and overwrites fileset_layout.py
       # in place: the directory identity is unchanged, so the tree symlink that
       # kernel.py:416 follows keeps resolving to the patched file.
-      - name: patch XnuPrelink for a wider native __KLD window
+      - name: report native segment sizes before prelink
+        working-directory: UniXNU-fuxi
         run: |
           set -euo pipefail
-          KIT=UniXNU/kits/XnuPrelink
-          test -d "$KIT" || { echo "missing $KIT" >&2; exit 1; }
-          curl -fsSL https://raw.githubusercontent.com/mjq-3/XnuPrelink/main/fileset_layout.py \
-            -o "$KIT/fileset_layout.py"
-          grep -q UNIXNU_KLD_SLACK "$KIT/fileset_layout.py" || {
-            echo 'patch missing after download' >&2; exit 1; }
-          python3 -c "import ast; ast.parse(open('$KIT/fileset_layout.py').read())"
-          echo "XnuPrelink patched: $(grep -c UNIXNU_KLD_SLACK "$KIT/fileset_layout.py") marker(s), $(wc -l < "$KIT/fileset_layout.py") lines"
-          for tree in UniXNU/out/*/*/tree; do
-            [ -d "$tree/kits" ] || continue
-            echo "tree kit: $(readlink -f "$tree/kits/XnuPrelink" 2>/dev/null || echo missing)"
-          done
+          K=../UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+          test -f "$K" || { echo "no native kernel at $K"; exit 1; }
+          echo "native kernel: $(wc -c < "$K") bytes"
+          python3 - "$K" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1],'rb').read()
+          def u32(o): return struct.unpack_from('<I', data, o)[0]
+          def u64(o): return struct.unpack_from('<Q', data, o)[0]
+          ncmds = u32(16); off = 32
+          print(f'{"segment":<20} {"vmsize":>14} {"filesize":>14} {"vmaddr":>18}')
+          total = 0
+          for _ in range(ncmds):
+              cmd = u32(off); csz = u32(off+4)
+              if cmd == 0x19:
+                  nm = data[off+8:off+24].split(b'\0')[0].decode('ascii','replace')
+                  va = u64(off+24); vs = u64(off+32); fs = u64(off+48)
+                  if vs:
+                      print(f'  {nm:<18} {vs:>14,} {fs:>14,} {va:#18x}')
+                      total += vs
+              off += csz
+          print(f'  total vmsize: {total:,} bytes ({total/1024/1024:.2f} MiB)')
+          PY
+          echo '--- kernelcache coalesced ranges ---'
+          python3 - ../UniXNU/out/ipsw/24A446/kernelcache.decompressed <<'PY'
+          import struct, sys
+          data = open(sys.argv[1],'rb').read()
+          def u32(o): return struct.unpack_from('<I', data, o)[0]
+          def u64(o): return struct.unpack_from('<Q', data, o)[0]
+          ncmds = u32(16); off = 32
+          for _ in range(ncmds):
+              cmd = u32(off); csz = u32(off+4)
+              if cmd == 0x19:
+                  nm = data[off+8:off+24].split(b'\0')[0].decode('ascii','replace')
+                  va = u64(off+24); vs = u64(off+32)
+                  if vs:
+                      print(f'  {nm:<20} {va:#18x} .. {va+vs:#18x}  {vs:>12,}')
+              off += csz
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         env:
-          UNIXNU_KLD_SLACK: "4194304"
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           FUXI_A740_ZAP_MBN: ${{ runner.temp }}/fuxi-gpu/a740_zap.mbn
           GITHUB_TOKEN: ${{ github.token }}
