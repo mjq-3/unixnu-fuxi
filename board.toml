@@ -284,6 +284,14 @@ model = "V57AP"
 "ui-reachability" = 1
 "ui-pip" = 1
 
+[adt.product.bytes]
+# Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt
+# (DisplayCornerRadius): 8-byte LE { u32 numerator, u32 denominator }.
+# Stock V57AP is 62/1 = 62 pt, which exposes black corner triangles during
+# SpringBoard app-launch/switcher transitions on the smaller physical bezel.
+# 24/1 = 24 pt = 72 px @3x aligns MobileGestalt, SpringBoard, FrontBoard and UIKit.
+"display-corner-radius" = "1800000001000000"
+
 [adt.buttons.string]
 compatible = "buttons"
 device_type = "buttons"
