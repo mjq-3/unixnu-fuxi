@@ -83,18 +83,9 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
-static int skip_field(unsigned cursor)
-{
-    /* Xiaomi 13 (fuxi) is single-cell (no dual fuel gauges or tablet keyboard cover); skip sheng-tablet-only board fields
-     * so unsupported properties do not stall refresh cycles with 2 s timeouts. */
-    return cursor == BmGauge1Remaining || cursor == BmGauge1Full ||
-           cursor == BmGauge2Remaining || cursor == BmGauge2Full ||
-           cursor == BmSlaveAuthentic;
-}
-
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    while (b->cursor < BmFields && (skip_field(b->cursor) || (kFields[b->cursor].slow && !b->slow_due))) b->cursor++;
+    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
 }
 
 static void advance(ShengBattmgr *b)
@@ -265,7 +256,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
-    int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
+    /* fuxi: one cell; its "gauge 2" fields are not a second gauge (round 39: g2 remaining 0, g2 full = g1 remaining, 47 % shown
+     * at 90 %). The firmware's capacity property (hundredths of a percent) comes first. */
+    int percent = HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : full > 0 ? (int)((remaining * 100 + full / 2) / full) : 0;
     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     s->charge_known = full > 0 || HAS(BmCapacity);
     s->charging = s->external && status == 1;

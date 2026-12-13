@@ -2,6 +2,7 @@
 """Build and stage libFuxiAppleID.dylib (and optional Absinthe relay config / fuxi-fpengine) for fuxi iOS 27."""
 import argparse
 import hashlib
+import os
 import json
 import plistlib
 import re
@@ -40,6 +41,8 @@ def main():
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] written to etc/absinthe-relay.txt')
     parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine executable')
     parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 sapd executable')
+    parser.add_argument('--sapd-home-dir', type=Path, default=None, help='Optional sapd-home directory for App Store SAP assets')
     args = parser.parse_args()
 
     out = args.output.resolve()
@@ -77,6 +80,9 @@ def main():
         '-framework', 'Security',
         '-o', str(dylib),
     ], check=True)
+    # 12-12 (Claude): FUXI_PREBUILT_APPLEID=<path> replaces the compiled dylib with a local prebuilt one (local test only; re-signed below)
+    if os.environ.get('FUXI_PREBUILT_APPLEID'):
+        shutil.copyfile(os.environ['FUXI_PREBUILT_APPLEID'], dylib)
     dylib.chmod(0o755)
     subprocess.run([
         'codesign', '--force', '--sign', '-', '--pagesize', '4096',
@@ -86,10 +92,40 @@ def main():
     subprocess.run(['codesign', '--verify', '--strict', str(dylib)], check=True)
     dylib_cdhash = cdhash_of(dylib)
 
+    # 12-12 (Claude): libRedwoodStore.dylib, ported verbatim from hakios inject_store26.m.
+    # Carries the ISAMSBagShim absinthe-requests fallback (fixes "bag did not contain request definitions").
+    rw_src = Path(__file__).resolve().parent.parent / 'package' / 'RedwoodStore' / 'inject_store26.m'
+    rw_dylib = lib_dir / 'libRedwoodStore.dylib'
+    subprocess.run([
+        'xcrun', 'clang',
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-dynamiclib', '-O2', '-g0', '-fobjc-arc',
+        '-I', str(rw_src.parent),
+        '-Wl,-not_for_dyld_shared_cache',
+        '-install_name', '/usr/lib/libRedwoodStore.dylib',
+        str(rw_src),
+        '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'Security',
+        '-lpthread', '-o', str(rw_dylib),
+    ], check=True)
+    # 12-12 (Claude): FUXI_PREBUILT_REDWOOD=<path> replaces the compiled dylib with a local prebuilt one (local test only; re-signed below)
+    if os.environ.get('FUXI_PREBUILT_REDWOOD'):
+        shutil.copyfile(os.environ['FUXI_PREBUILT_REDWOOD'], rw_dylib)
+    rw_dylib.chmod(0o755)
+    subprocess.run([
+        'codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        '--identifier', 'org.unixnu.fuxi.redwoodstore', str(rw_dylib),
+    ], check=True)
+    subprocess.run(['codesign', '--verify', '--strict', str(rw_dylib)], check=True)
+    rw_cdhash = cdhash_of(rw_dylib)
+
     # Merged into bluetooth-lib/ -> union-mounted over /usr/lib by fuxi-bluetooth-runtime.patch.
     directories = {'bluetooth-lib': 'lib'}
-    files = {'lib/libFuxiAppleID.dylib': hashlib.sha256(dylib.read_bytes()).hexdigest()}
-    cdhashes = {'libFuxiAppleID.dylib': dylib_cdhash}
+    files = {
+        'lib/libFuxiAppleID.dylib': hashlib.sha256(dylib.read_bytes()).hexdigest(),
+        'lib/libRedwoodStore.dylib': hashlib.sha256(rw_dylib.read_bytes()).hexdigest(),
+    }
+    cdhashes = {'libFuxiAppleID.dylib': dylib_cdhash, 'libRedwoodStore.dylib': rw_cdhash}
 
     relay = args.absinthe_relay.strip()
     if relay:
@@ -133,14 +169,14 @@ def main():
             'Label': 'org.unixnu.fuxi.fpengine',
             'ProgramArguments': [
                 '/usr/libexec/fuxi-fpengine',
-                '--lib-dir', '/private/var/ngpu/fp-engines',
-                '--adi-dir', '/private/var/db/fuxi-adi',
             ],
             'RunAtLoad': True,
             'KeepAlive': True,
             'ThrottleInterval': 5,
             'UserName': 'root',
         }
+        if os.environ.get('FUXI_SAPD_PLIST'):  # round202 also sets this on the fpengine job
+            job['ProcessType'] = 'Adaptive'
         job_path = daemons_dir / 'org.unixnu.fuxi.fpengine.plist'
         job_path.write_bytes(plistlib.dumps(job))
         directories['daemons'] = 'daemons'
@@ -155,6 +191,58 @@ def main():
         directories['fp-engines'] = 'fp-engines'
         for p in sorted(x for x in eng_dst.rglob('*') if x.is_file()):
             files[f'fp-engines/{p.relative_to(eng_dst).as_posix()}'] = hashlib.sha256(p.read_bytes()).hexdigest()
+    if args.sapd_bin is not None:
+        sapd_src = args.sapd_bin.expanduser().resolve()
+        if not sapd_src.is_file():
+            raise SystemExit(f'Missing sapd binary: {sapd_src}')
+        bin_dir = out / 'bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        sapd_dst = bin_dir / 'sapd'
+        shutil.copy2(sapd_src, sapd_dst)
+        sapd_dst.chmod(0o755)
+        sapd_ent = out / 'sapd-entitlements.plist'
+        sapd_ent.write_bytes(plistlib.dumps({
+            'com.apple.private.security.no-container': True,
+            'get-task-allow': True,
+        }))
+        # 12-13 (Claude): with FUXI_SAPD_PLIST the prebuilt sapd keeps its own signature, byte for byte as in round202.
+        if not os.environ.get('FUXI_SAPD_PLIST'):
+            subprocess.run([
+                'codesign', '--force', '--sign', '-', '--pagesize', '4096',
+                '--identifier', 'org.unixnu.fuxi.sapd',
+                '--entitlements', str(sapd_ent),
+                str(sapd_dst),
+            ], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', str(sapd_dst)], check=True)
+        cdhashes['sapd'] = cdhash_of(sapd_dst)
+        directories['wifi-bin'] = 'bin'
+        files['bin/sapd'] = hashlib.sha256(sapd_dst.read_bytes()).hexdigest()
+        # 12-13 (Claude): FUXI_SAPD_PLIST=1 also runs sapd as its own launchd job, the same six keys as the round202 image.
+        if os.environ.get('FUXI_SAPD_PLIST'):
+            daemons_dir = out / 'daemons'
+            daemons_dir.mkdir(parents=True, exist_ok=True)
+            sapd_job = daemons_dir / 'org.unixnu.fuxi.sapd.plist'
+            sapd_job.write_bytes(plistlib.dumps({
+                'Label': 'org.unixnu.fuxi.sapd',
+                'ProgramArguments': ['/usr/libexec/sapd'],
+                'RunAtLoad': True,
+                'KeepAlive': True,
+                'UserName': 'root',
+                'ProcessType': 'Adaptive',
+                'ThrottleInterval': 5,
+            }))
+            directories['daemons'] = 'daemons'
+            files['daemons/org.unixnu.fuxi.sapd.plist'] = hashlib.sha256(sapd_job.read_bytes()).hexdigest()
+    if args.sapd_home_dir is not None:
+        sh_src = args.sapd_home_dir.expanduser().resolve()
+        if not sh_src.is_dir():
+            raise SystemExit(f'Missing sapd-home directory: {sh_src}')
+        sh_dst = out / 'sapd-home'
+        shutil.copytree(sh_src, sh_dst, dirs_exist_ok=True)
+        directories['sapd-home'] = 'sapd-home'
+        for p in sorted(x for x in sh_dst.rglob('*') if x.is_file()):
+            p.chmod(0o644)
+            files[f'sapd-home/{p.relative_to(sh_dst).as_posix()}'] = hashlib.sha256(p.read_bytes()).hexdigest()
 
     report = {
         'built': True,

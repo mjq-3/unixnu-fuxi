@@ -50,7 +50,38 @@
 #include "CpuFreqSnapshot.h"
 #include "QcomRpmh.h"
 #include "ThermalProbe.h"
-#include "ThermalPolicy.h"
+extern "C" {   // round 70: VideoProbe.cpp / VtHost.cpp / VideoToolboxProbe.cpp, weak so the probe builds without them
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern char native_video_text[128] __attribute__((weak_import));
+extern char native_video_fw_error[6][200] __attribute__((weak_import));
+extern volatile uint32_t native_video_fw_errors __attribute__((weak_import));
+// round 80: SoftwareAES / FairPlay / AKS / vmm-hide probe counters
+extern volatile uint32_t native_aes_registered;
+extern volatile uint32_t native_aes_kat_status;
+extern volatile uint32_t native_aes_completed;
+extern volatile uint32_t native_aes_fairplay_key_uses;
+extern volatile uint32_t native_aes_nonce_key_uses;
+extern volatile uint32_t native_aes_unsupported_key;
+extern volatile uint32_t native_aes_last_unsupported_selector;
+extern volatile uint32_t native_vmm_hide_hits;
+extern volatile uint32_t native_aks_opens;
+extern volatile uint32_t native_aks_calls;
+extern volatile int sheng_watchdog_policy_status;
+extern volatile int native_vtpv_stats[4] __attribute__((weak_import));
+struct vt_paravirt_record_v { uint32_t seq, pid, length, surface_count, type, flags; uint64_t request; uint8_t uuid[16]; uint32_t surfaces[5], reserved; uint8_t payload[64]; };
+extern struct vt_paravirt_record_v vt_paravirt_log[32] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_sent __attribute__((weak_import)), vt_paravirt_dropped __attribute__((weak_import)),
+    vt_paravirt_hostless __attribute__((weak_import)), vt_paravirt_notify_calls __attribute__((weak_import)), vt_paravirt_notify_result __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
+    vt_host_frames_out __attribute__((weak_import)), vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
+extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern char vt_host_trace[64][112] __attribute__((weak_import));
+extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens __attribute__((weak_import)),
+    vt_paravirt_messages __attribute__((weak_import)), vt_paravirt_refused __attribute__((weak_import)),
+    vt_paravirt_closes __attribute__((weak_import)), vt_paravirt_buffer_fail __attribute__((weak_import));
+}
+#include "ThermalPolicy.h"   // upstream UniXNU-sheng PR #177 (632d260): ACK-aligned thermal/cpufreq policy
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -72,18 +103,26 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
+// fuxi: every one of these is linked into the fuxi kernel, so they are strong references (no &sym checks below).
 extern volatile uint32_t native_adreno_method_stats[20][4];
-uint32_t native_adreno_submit_count(void);
 extern volatile uint32_t native_hid_input_events[8];
+// fuxi: FuxiTouchProbe.cpp's publish() adds 2 per touch frame; NativeHidInput's event [6] never moves on iOS 27 (FTS path).
+extern volatile uint32_t native_touch_seq __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6];
 extern volatile uint32_t native_thermal_info[9];
 extern volatile uint32_t native_thermal_over[3];
 extern volatile int32_t native_thermal_now[8];
 extern volatile uint32_t native_thermal_lmh[3][8];
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
-extern volatile uint32_t armcpu_cpu_init_completed;
-void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+extern volatile uint32_t armcpu_cpu_init_completed;           // ArmCpu@7620b65 ArmCpu.cpp
+void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);   // xnu osfmk/kern/sched_prim.c
 uint64_t sheng_cpu_idle_mach(int cpu);
+unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
+extern "C" volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
+extern "C" {
+__attribute__((weak)) volatile uint32_t armcpu_ipi_matrix[8][8] = {}, armcpu_timer_gap[8][5] = {}, armcpu_timer_next[8][6] = {};
+__attribute__((weak)) volatile uint64_t armcpu_ipi_bt[64][7] = {}, armcpu_ipi_ref = 0, armcpu_timer_early[8] = {};
+}
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
@@ -253,13 +292,14 @@ bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
+bool gComfortCap = true;   // fuxi: cpufreq-comfort (thermalCapPercent handheld ceiling on top of the ACK policy)
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
-bool gD2ShedTurbo = false;
+bool gD2ShedTurbo = true;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 uint32_t gD1LmhCapKHz = 2323200u;
 int gMemThermalActive = 0;
-int32_t gBoostMaxMc = 75000, gBoostResumeMc = 72000;
+int32_t gBoostMaxMc = 95000, gBoostResumeMc = 90000;
 bool gBoostThermalLatched[3];
 constexpr int32_t kThermalNone = (-2147483647 - 1);
 
@@ -641,6 +681,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
             gBoostThermalLatched[d] = true;
             return false;
         }
+        // Legacy mode: reject both pending (1) and unmapped/unknown (2).
         if (snap.lmh_pending[d] != 0) {
             if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
             gBoostThermalLatched[d] = true;
@@ -651,7 +692,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
             return false;
         }
     } else {
-        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 85000)) return false;
+        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 90000)) return false;
         // Clear pending HW LMh IRQ and skip boost this window without sticky thermal latch; ignore unmapped GIC (2).
         if (snap.lmh_pending[d] == 1u) {
             if (gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
@@ -671,11 +712,12 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
 }
 
 // Monotonic active thermal cap (% of non-turbo max) tuned for compact handheld thermal comfort (fuxi):
-// 100% below 70 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 70..85 C and clamped to 50% at >= 85 C.
+// 100% below 80 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 80..95 C and clamped to 50% at >= 95 C.
+int32_t gComfortStartMc = 80000;  // fuxi: cpufreq-comfort=<C> (>= 50) moves the ramp start; 1 = 80 C, 0 = off
 uint32_t thermalCapPercent(int32_t mc, bool overAny) {
     if (mc == kThermalNone) return 100u;
-    if (mc >= 85000) return 50u;
-    if (mc >= 70000) return 100u - (uint32_t)(((uint64_t)(mc - 70000) * 45ull) / 15000ull);
+    if (mc >= gComfortStartMc + 15000) return 50u;
+    if (mc >= gComfortStartMc) return 100u - (uint32_t)(((uint64_t)(mc - gComfortStartMc) * 45ull) / 15000ull);
     return overAny ? 75u : 100u;
 }
 
@@ -735,16 +777,16 @@ void governorThread(void *, wait_result_t) {
     // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
     // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
     auto hidActivity = [&]() -> uint32_t {
-        uint32_t count = native_hid_input_events[6];
+        uint32_t count = native_hid_input_events[6] + (&native_touch_seq ? native_touch_seq : 0);
         if (gHidBoost) {
             count += native_hid_input_events[4] + native_hid_input_events[5];
             count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
         }
         return count;
     };
-    // Track all GPU submit methods (Method 5/19/21 via Adreno740 PR #37 helper).
+    // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]).
     auto gpuSubmitCount = [&]() -> uint32_t {
-        return native_adreno_submit_count();
+        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
     };
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
@@ -758,7 +800,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
-    bool fastPoll = false, idlePoll = false, prevBoost = false;
+    bool fastPoll = false, prevBoost = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
@@ -766,8 +808,8 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : (idlePoll ? 40u : 16u));
-        if (!dispSleep && !prevBoost && boostAbs) {
+        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : 16u);
+        if (!dispSleep && !prevBoost && boostAbs) {   // upstream 2d715f4: wake on input instead of finishing the poll sleep
             const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
             if (hidActivity() != hidCount) {
@@ -909,6 +951,7 @@ void governorThread(void *, wait_result_t) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
+                /* R11: modest 1017.6 MHz lift on unclipped GC/Sound bursts (strictly bounded by framing cap below). */
                 if (d == 0 && !gThermalLegacy && framing && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
                     while (want + 1 < l.count && l.khz[want] < 1017600u) ++want;
                 }
@@ -932,9 +975,7 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * floorPct) ++want;
             }
             if (d > 0) {
-                // Only treat >= 20% P/Prime cluster activity as active for the 192 ms half-max hold
-                // so light background/10 Hz UI wakes do not pin d1 at ~1443 MHz while idle.
-                quietNs[d] = busy[d] < 200 ? quietNs[d] + ns : 0;
+                quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
                 else if (displayOn && quietNs[d] < 192000000ull)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
@@ -943,11 +984,15 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
             if (!displayOn) {
-                // While the display is off, cap clusters to <= 50% of non-turbo max so background daemons do not heat the handset.
+                // fuxi: while the display is off, cap clusters to <= 50% of non-turbo max so background daemons do not heat the handset.
                 const uint64_t offCap = (uint64_t)l.khz[nonTurboMax] / 2ull;
                 if (want > nonTurboMax) want = nonTurboMax;
                 while (want > 0 && l.khz[want] > offCap) --want;
             }
+            // On SM8550 VDD_APC1 is shared by d1 (4xGold) and d2 (1xX3): voting d2 3187.2 MHz turbo
+            // while >= 2 Gold cores are active never delivers 3187 MHz, only lifts Gold voltage/clocks
+            // (2592 -> 2707 MHz) and trips HW LMh clipping d2 down to 2227-2477 MHz. Reserve 3187.2 MHz
+            // for true <= 1 Gold core bursts (rollback via cpufreq-d1-lmh-cap=0).
             const bool shedCoresQuiet = (goldShedSt.active >= 2u)
                 ? (cpuBusy[5] < 50u && cpuBusy[6] < 50u) : (cpuBusy[6] < 50u);
             const bool d2ShedTurboOk = gD2ShedTurbo && goldShedSt.active && !d2Clipped && shedCoresQuiet;
@@ -980,6 +1025,19 @@ void governorThread(void *, wait_result_t) {
                             while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
                         }
                         if (capSnap->pressure_level >= 3u) thermalUrgent = true;
+                    }
+                    // fuxi handheld comfort ceiling (70..85 C -> 100..55%, 50% at >= 85 C) layered under the ACK curve:
+                    // a phone shell has no tablet-sized heat spreader. cpufreq-comfort=0 leaves only the upstream curve.
+                    // Allow Prime X3 (d2) touch-boost bursts up to 85 C to clear SpringBoard app-launch CPU stalls;
+                    // sustained non-boost load still obeys the 70 C comfort cap and upstream hardware thermal curve.
+                    if (gComfortCap && !(d == 2 && boost && capSnap->cpu_mc[2] < 85000)) {
+                        const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], false);
+                        if (pct < 100u) {
+                            uint64_t comfortKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
+                            if (d == 0 && gEFloorKHz && comfortKHz < gEFloorKHz) comfortKHz = gEFloorKHz;
+                            if (want > nonTurboMax) want = nonTurboMax;
+                            while (want > 0 && l.khz[want] > comfortKHz) --want;
+                        }
                     }
                 }
             }
@@ -1043,8 +1101,6 @@ void governorThread(void *, wait_result_t) {
             __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);
         }
         fastPoll = displayOn && (framing || boost || busy[1] >= 350 || busy[2] >= 350);
-        idlePoll = displayOn && !fastPoll && busy[0] < 200 &&
-                   quietNs[1] >= 192000000ull && quietNs[2] >= 192000000ull;
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
@@ -1077,8 +1133,22 @@ void governorThread(void *, wait_result_t) {
                 native_cpufreq_ramp[d * 3 + 2] = fullVote[d] ? (uint32_t)(fullState[d] * 100 / fullVote[d]) : 0;
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
             }
-            ++loggedWindows;
-            if (loggedWindows <= 12 || (loggedWindows <= 120 && loggedWindows % 6 == 0)) {
+            if (++loggedWindows <= 12 || loggedWindows % 3 == 0) {
+                if (loggedWindows > 12) {   // fuxi round 39: per-CPU busy and the ArmCpu idle rows (diag=1)
+                    printf("[fuxi-cpubusy]"); for (unsigned c = 0; c < kCpus; ++c) printf(" %u", gSnapshot.cpuBusyPm[c]); printf("\n");
+                    for (unsigned f = 0; f < 8; ++f) {   // round 44: IPIs sent by core f to each core, and taken by f
+                        printf("[fuxi-ipi] from%u", f); for (unsigned t = 0; t < 8; ++t) printf(" %u", armcpu_ipi_matrix[f][t]);
+                        printf(" | taken %u timer %u gap %u/%u/%u/%u/%u\n", armcpu_core_sgi[f], armcpu_core_timer[f], armcpu_timer_gap[f][0], armcpu_timer_gap[f][1], armcpu_timer_gap[f][2], armcpu_timer_gap[f][3], armcpu_timer_gap[f][4]);
+                        printf("[fuxi-tnext] cpu%u %u/%u/%u/%u/%u/%u\n", f, armcpu_timer_next[f][0], armcpu_timer_next[f][1], armcpu_timer_next[f][2], armcpu_timer_next[f][3], armcpu_timer_next[f][4], armcpu_timer_next[f][5]);
+                        printf("[fuxi-tearly] cpu%u %llu\n", f, (unsigned long long)armcpu_timer_early[f]);
+                        if (f == 7) {
+                            printf("[fuxi-ipibt] ref %llx\n", (unsigned long long)armcpu_ipi_ref);
+                            for (unsigned b = 0; b < 64; ++b) if (armcpu_ipi_bt[b][6] > 200)
+                                printf("[fuxi-ipibt] %llu %llx %llx %llx %llx %llx %llx\n", (unsigned long long)armcpu_ipi_bt[b][6], (unsigned long long)armcpu_ipi_bt[b][0], (unsigned long long)armcpu_ipi_bt[b][1], (unsigned long long)armcpu_ipi_bt[b][2], (unsigned long long)armcpu_ipi_bt[b][3], (unsigned long long)armcpu_ipi_bt[b][4], (unsigned long long)armcpu_ipi_bt[b][5]);
+                        }
+                    }
+                    char row[256]; for (unsigned r = 0; r < 20 && armcpu_stats_row(r, row, sizeof row); ++r) printf("[fuxi-armcpu] %s\n", row);
+                }
                 printf("[fuxi-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u disp=%u temp=%d/%d/%dC\n",
                        loggedWindows,
                        native_cpufreq_gov[1], native_cpufreq_gov[2],
@@ -1089,6 +1159,40 @@ void governorThread(void *, wait_result_t) {
                        native_thermal_now[0] == kThermalNone ? -1 : native_thermal_now[0] / 1000,
                        native_thermal_now[1] == kThermalNone ? -1 : native_thermal_now[1] / 1000,
                        native_thermal_now[2] == kThermalNone ? -1 : native_thermal_now[2] / 1000);
+                if (&native_video_stats) {   // round 70: VPU / VideoToolbox host state
+                    printf("[fuxi-video] st=%d err=%d fw=%d scm=%x/%x rpmh=%x irq=%d sys=%d vt=%d s=%u in=%u out=%u e=%u es=%u ev=%d %s\n",
+                           native_video_stats[0], native_video_stats[1], native_video_stats[10], native_video_stats[12], native_video_stats[13],
+                           native_video_stats[14], native_video_stats[3], native_video_stats[6], &native_vtpv_stats ? native_vtpv_stats[0] : 9,
+                           &vt_host_sessions ? vt_host_sessions : 0, &vt_host_frames_in ? vt_host_frames_in : 0, &vt_host_frames_out ? vt_host_frames_out : 0,
+                           &vt_host_errors ? vt_host_errors : 0, &vt_host_error_stage ? vt_host_error_stage : 0, &vt_host_error_value ? vt_host_error_value : 0,
+                           &native_video_text ? native_video_text : "");
+                    if (&vt_paravirt_opens)   // round 72: the guest transport: opens, messages from VideoToolbox, refused, closes
+                        printf("[fuxi-vtpv] stage=%u opens=%u msgs=%u refused=%u closes=%u buffail=%u\n", vt_paravirt_stage, vt_paravirt_opens,
+                               vt_paravirt_messages, vt_paravirt_refused, vt_paravirt_closes, vt_paravirt_buffer_fail);
+                    if (&vt_paravirt_log && &vt_paravirt_hostless) {   // round 74: what VideoToolbox asked and what went back
+                        printf("[fuxi-vtpv2] sent=%u dropped=%u hostless=%u notify=%u/%u\n", vt_paravirt_sent, vt_paravirt_dropped,
+                               vt_paravirt_hostless, vt_paravirt_notify_calls, vt_paravirt_notify_result);
+                        const uint32_t n = vt_paravirt_messages;
+                        for (uint32_t i = n > 6 ? n - 6 : 0; i < n; ++i) {
+                            const auto &r = vt_paravirt_log[i % 32];
+                            printf("[fuxi-vtmsg] #%u pid=%u type=%c%c%c%c len=%u flags=%x req=%llu surf=%u\n", r.seq, r.pid,
+                                   (char)(r.type >> 24), (char)(r.type >> 16), (char)(r.type >> 8), (char)r.type, r.length, r.flags,
+                                   (unsigned long long)r.request, r.surface_count);
+                        }
+                    }
+                    if (&vt_host_trace_count && &vt_host_trace) {
+                        static uint32_t shown;
+                        const uint32_t n = vt_host_trace_count;
+                        for (; shown < n; ++shown) if (n - shown <= 64) printf("[fuxi-vt] %s\n", vt_host_trace[shown % 64]);
+                    }
+                    if (&native_video_fw_errors && native_video_fw_errors) printf("[fuxi-vfw] %u %s | %s\n", native_video_fw_errors, native_video_fw_error[0], native_video_fw_error[1]);
+                }
+                printf("[fuxi-fp] aes_reg=%u kat=%u done=%u fp899=%u n8a4=%u unsup=%u last=0x%x vmm_hide=%u aks=%u/%u pol=%d\n",
+                       native_aes_registered, native_aes_kat_status, native_aes_completed,
+                       native_aes_fairplay_key_uses, native_aes_nonce_key_uses,
+                       native_aes_unsupported_key, native_aes_last_unsupported_selector,
+                       native_vmm_hide_hits, native_aks_opens, native_aks_calls,
+                       sheng_watchdog_policy_status);
             }
             winNs = 0;
         }
@@ -1193,8 +1297,14 @@ extern "C" void fuxi_cpufreq_wake(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 75, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    // fuxi handheld defaults (boost 750 ms, frame 250 ms / 65 %, comfort 80 C, boost max 85 C); the R12 knobs use upstream defaults
+    // (Prime framing floor 100 %, E-shed on, edge-gold-lmh-shed=1, d1 LMh cap 2323.2 MHz).
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 750, frameMs = 250, framePct = 65, primeFramePct = 100, hidBoost = 1;
+    unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 1;
+    unsigned comfort = 1;
+    PE_parse_boot_argn("cpufreq-comfort", &comfort, sizeof(comfort));
+    gComfortCap = (comfort != 0);
+    if (comfort >= 50 && comfort <= 95) gComfortStartMc = (int32_t)comfort * 1000;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

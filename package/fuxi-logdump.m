@@ -4,19 +4,19 @@
 // The unified log is not persisted on this port, so its history cannot be read; the live stream can (what `log stream` uses:
 // LoggingSupport's os_activity_stream). This daemon follows it and keeps the messages of the processes behind Apple's online
 // services (App Store, accounts, FairPlay, activation, push, attestation, weather, location, trust), and prints them:
-//   - to stdout, which the launchd job hands to /dev/console: the serial capture carries only critical/error/fault "FXLOG"
-//     lines (rate limited, no disk writes, INFO/DEBUG omitted to keep boot overhead minimal).
+//   - to stdout, which the launchd job hands to /dev/console: the serial capture carries them as "FXLOG" lines (rate limited,
+//     the console is a slow line; errors and faults go first);
+//   - to /private/var/db/fuxi-logdump.log (capped), for a later look.
 // Optional: /private/var/ngpu/etc/logdump/processes.txt, one process name (or path part) per line, replaces the built-in list.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 
 // The public ActivityStreamAPI.h entry, with the extra word the iOS 17 port found after proc_id; which of the two layouts this
 // system uses is decided per entry from where the image path pointer is (see imagePath).
@@ -35,13 +35,95 @@ typedef struct fx_stream_entry {
 typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
-    "audiomxd", "VirtualAudio", "mediaserverd",
-    "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
-    "cameracaptured", "Camera", "Files", "Weather", "backboardd",
-    "Setup", "budd", "mobileactivationd", "purplebuddy",
+    "wifid", "WiFiPolicy", "wifianalyticsd", "wifip2pd", "configd", "ipconfig", "Preferences", "symptomsd",
+    "appstored", "AppStore", "storekitd", "itunesstored", "akd", "adid", "fairplayd", "fairplayd.H2", "fairplaydeviceidentityd", "MobileGestaltHelper", "mobilegestalt-helper", "mobileactivationd", "apsd",
+    "identityservicesd", "accountsd", "appattestd", "devicecheckd", "DeviceCheck", "trustd", "weatherd", "Weather",
+    "WeatherKit", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
+    "gamed", "cloudd", "itunescloudd", "searchpartyd", "softwareupdated", "mobileassetd", "nehelper", "nesessionmanager",
+    "dmd", "remotemanagementd", "Setup", "lockdownd", "absd", "keybagd", "securityd", "coreauthd",
+    "abm-helper", "CommCenterRootHelper",
 };
+
+// fuxi baseband (Claude 2026-12-09): ABM and BBUpdater say why a boot failed only in %s messages, which logd shows as <private>
+// unless the subsystem's logging preferences allow private data. The same three files and contents as UniXNU/QcomBaseband
+// platform/coachz/patches/coachz-prelink-baseband.patch (coachz_baseband_prepare); written here only when the kernel runs with
+// fuxi-modem=N (N != 0). They live on Data: logd applies them from the next boot on, and they hold device identifiers (local only).
+static int basebandPrivateLogging(void)
+{
+    char args[1024] = {0};
+    size_t size = sizeof args - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return -1;
+    const char *at = strstr(args, "fuxi-modem=");
+    if (!at || at[11] == '0') return 0;
+    static const char *const paths[] = {   // (12-10: + com.apple.telephony.bb.abm)
+        "/private/var/preferences/Logging/Subsystems/com.apple.telephony.abm.plist",
+        "/private/var/preferences/Logging/Subsystems/com.apple.telephony.bb.plist",
+        "/private/var/preferences/Logging/Subsystems/com.apple.CommCenter.plist",
+        "/private/var/preferences/Logging/Subsystems/com.apple.telephony.bb.abm.plist",
+    };
+    static const char body[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>DEFAULT-OPTIONS</key><dict>"
+        "<key>Enable-Private-Data</key><true/><key>Privacy-Enable-Level</key><string>Private</string>"
+        /* 12-10: BootModule state lines ("Registering event handlers", "transport is ready", "boot state changing") never reached the
+         * stream at the default level; turn the subsystems up to Debug (the stream already asks for INFO|DEBUG). */
+        "<key>Level</key><dict><key>Enable</key><string>Debug</string><key>Persist</key><string>Debug</string></dict></dict></dict></plist>\n";
+    mkdir("/private/var/preferences/Logging", 0755);
+    mkdir("/private/var/preferences/Logging/Subsystems", 0755);
+    int written = 0;
+    for (unsigned i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+        FILE *f = fopen(paths[i], "w");
+        if (!f) continue;
+        if (fwrite(body, 1, sizeof body - 1, f) == sizeof body - 1) ++written;
+        fclose(f);
+        chmod(paths[i], 0644);
+    }
+    return written;
+}
+// claude 12-10: ABM keeps its own logs under /private/var/wireless/Library/Logs (dumpState wrote abm.workspace there). BootModule's
+// state lines never reached the unified-log stream, so list that tree and print the lines of its text files that speak of the boot
+// path. Serial console only (local); with fuxi-modem=N only.
+static void abmFileLogs(const char *when)
+{
+    char args[1024] = {0};
+    size_t size = sizeof args - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return;
+    const char *at = strstr(args, "fuxi-modem=");
+    if (!at || at[11] == '0') return;
+    @autoreleasepool {
+        NSString *root = @"/private/var/wireless/Library/Logs";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDirectoryEnumerator *e = [fm enumeratorAtPath:root];
+        unsigned files = 0, printed = 0;
+        NSString *rel;
+        while ((rel = [e nextObject]) && files < 400) {
+            NSString *path = [root stringByAppendingPathComponent:rel];
+            NSDictionary *attr = [e fileAttributes];
+            if (![attr[NSFileType] isEqual:NSFileTypeRegular]) continue;
+            ++files;
+            const unsigned long long bytes = [attr fileSize];
+            printf("FXABM %s file %s %llu\n", when, rel.UTF8String, bytes);
+            NSString *ext = rel.pathExtension.lowercaseString;
+            if (bytes == 0 || bytes > (8u << 20) || !([ext isEqual:@"log"] || [ext isEqual:@"txt"] || [ext isEqual:@""])) continue;
+            NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+            if (!text) continue;
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                if (printed >= 400) break;
+                const char *c = line.UTF8String;
+                if (!c) continue;
+                if (strstr(c, "oot") || strstr(c, "ransport") || strstr(c, "state") || strstr(c, "State") || strstr(c, "irmware") ||
+                    strstr(c, "odem") || strstr(c, "PCI") || strstr(c, "fail") || strstr(c, "Fail")) {
+                    printf("FXABM %s %.40s: %.300s\n", when, rel.lastPathComponent.UTF8String, c);
+                    ++printed;
+                }
+            }
+        }
+        printf("FXABM %s done: %u files, %u lines\n", when, files, printed);
+    }
+}
 static char gProcesses[64][48];
 static unsigned gProcessCount;
+static FILE *gFile;
+static size_t gFileBytes;
+static const size_t kFileCap = 4u << 20;
 
 static void loadProcesses(void)
 {
@@ -88,54 +170,12 @@ static bool wanted(const char *path)
     return false;
 }
 
-static bool noisy(const char *text)
-{
-    static const char *const skip[] = {
-        "MediaSafetyNet", "runningboardd", "Decoded RBSProcessHandle",
-        "Received state update", "Update skipped", "Hit the server",
-        "CFPrefsManagedSource", "Update delivered for", "Country code",
-        "country code", "Ping timer fired", "IOPowerSources",
-        "com.apple.iokit.powerdxpc", "Monitoring process with pid",
-        "Updating configuration of monitor", "Successfully synced configuration",
-        "VirtualAudio_PlugIn.mm:5943", "VirtualAudio_PlugIn.mm:6300", "VirtualAudio_PlugIn.mm:6303",
-        "Checking whether the alternate", "Alternate device specification",
-        "Creating alternate vad specification",
-        "HALS_IOStreamDSP.cpp:756", "HALS_IOStreamDSP.cpp:642",
-        "BindingEvaluator::CreateWithBundleInfo", "Truncating a list of bindings",
-        "Successfully built alternate concrete route", "Alt VAD type", "Attempt ActivateFor",
-        "Using cached colistening", "Applying PolicyMute",
-        "nw_", "CFPrefs", "CloudKit", "APSConnection", "CKErrorDomain",
-        "Transaction created", "Transaction released", "rtaid::Manager",
-        "MXAccessor.mm", "AudioSessionServerImpCommon.mm", "CMSMDebugUtility",
-        "Evaluating dispatch of UIEvent", "Sending UIEvent", "CADisplayLink",
-        "Reloading input views", "FigPlayMonitor", "MX_SystemStatus",
-        "MX_RunningBoardServices", "DetectorNode.cpp", "Detector.cpp",
-        "SpatializationManager", "SessionCore_NotificationHandlers",
-        "AVAudioSessionCallbackDispatcher", "SessionMap.mm",
-        "AVAudioSessionCachingUtils", "Recording audio file exists",
-        "AudioSessionClock", "audioSessionClock_GetAnchorTime",
-        "Sampling value:", "Flush manager", "personaAttributesForPersonaType",
-        "Current reporterIDs", "Destroying reporter", "Stopping reporter",
-        "Sending message. { reporterID=",
-    };
-    for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
-    return false;
-}
-
 static bool urgent(const char *text)
 {
-    static const char *const words[] = {
-        "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported",
-        "EXCEPTION", "Exception", "Terminating", "unrecognized", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
-        "Could not", "Unknown product", "Initial route", "SubPort", "ssrc",
-        "ShengAudio:", "19.2MHz", "AHSFirmwareReadyNotifier",
-        "AQMEIO", "AudioQueue", "-66681", "StartIO", "StartInput",
-        "DigitalMic", "PlayAndRecord", "ClientEntry.mm:921", "SynthOutput.mm:725",
-        "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
-        "[fuxi-metal-refuse]", "native-metal:", "protection",
-        "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
-    };
+    static const char *const words[] = {"rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
+                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
+                                        // 12-11: baseband bring-up lines, kept whatever the rate (cc3 lost them at CommCenter start)
+                                        "Fuxi", "Faking", "Fake Boot", "boot state", "bootstage", "Listening for PCI", "boot.mod"};
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
 }
@@ -150,66 +190,163 @@ static double now(void)
 int main(void)
 {
     @autoreleasepool {
-        // Only run live console os_log streaming on usb_debug=true diagnostic builds.
-        char bootargs[1024] = {0};
-        size_t bootargs_len = sizeof(bootargs) - 1;
-        if (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) != 0 ||
-            !strstr(bootargs, "qcom-usb-debug=1")) {
-            return 0;
-        }
         // fuxi round 19: launchd did not start the job with StandardOutPath /dev/console (no AMFI exec line in round 18);
         // the console is opened here instead.
         const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
         if (console >= 0) {dup2(console, 1); dup2(console, 2); if (console > 2) close(console);}
         setvbuf(stdout, NULL, _IOLBF, 0);
         loadProcesses();
+        printf("FXLOG baseband private logging: %d files\n", basebandPrivateLogging());
+        gFile = fopen("/private/var/db/fuxi-logdump.log", "w");
         void *ls = dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
         void *(*forPid)(pid_t, uint32_t, fx_stream_block) = ls ? (void *(*)(pid_t, uint32_t, fx_stream_block))dlsym(ls, "os_activity_stream_for_pid") : NULL;
         void (*resume)(void *) = ls ? (void (*)(void *))dlsym(ls, "os_activity_stream_resume") : NULL;
         char *(*formatted)(void *) = ls ? (char *(*)(void *))dlsym(ls, "os_log_copy_formatted_message") : NULL;
-        printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d processes %u (default/error/fault only)\n",
-               ls != NULL, forPid != NULL, resume != NULL, formatted != NULL, gProcessCount);
+        printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d file %d processes %u\n", ls != NULL, forPid != NULL,
+               resume != NULL, formatted != NULL, gFile != NULL, gProcessCount);
+        {   // fuxi round 79: MobileGestalt identity + activation answers for Apple ID / FairPlay / system-app networking diagnosis
+            void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+            CFTypeRef (*copyAnswer)(CFStringRef) = mg ? (CFTypeRef (*)(CFStringRef))dlsym(mg, "MGCopyAnswer") : NULL;
+            NSArray *keys = @[@"ProductType", @"HWModelStr", @"DeviceClass", @"UniqueChipID", @"DieId",
+                              @"SerialNumber", @"MLBSerialNumber", @"UniqueDeviceID", @"ActivationState",
+                              @"WifiAddress", @"RegionCode", @"ProductVersion", @"BuildVersion"];
+            for (NSString *key in keys) {
+                CFTypeRef v = copyAnswer ? copyAnswer((__bridge CFStringRef)key) : NULL;
+                printf("FXLOG mg %s = %s\n", key.UTF8String, v ? [[(__bridge id)v description] UTF8String] : "(null)");
+                if (v) CFRelease(v);
+            }
+        }
+        {   // Claude 12-10 (baseband): which product / radio / vendor libTelephonyUtilDynamic derives from the MobileGestalt model.
+            // Read-only. The same lines from libFuxiAppleID.dylib never reached the console (its os_log format strings are outside
+            // the shared cache, so formatted() drops them); this daemon prints to stdout, which launchd hands to /dev/console.
+            void *tu = dlopen("/usr/lib/libTelephonyUtilDynamic.dylib", RTLD_NOW);
+            struct HwModel { uint32_t a, b, c; };
+            struct HwModel (*getModel)(void) = tu ? (struct HwModel (*)(void))dlsym(tu, "TelephonyCapabilitiesGetHardwareModel") : NULL;
+            int (*getProduct)(void) = tu ? (int (*)(void))dlsym(tu, "TelephonyRadiosGetProduct") : NULL;
+            int (*getRadio)(void) = tu ? (int (*)(void))dlsym(tu, "TelephonyRadiosGetRadio") : NULL;
+            int (*getVendor)(void) = tu ? (int (*)(void))dlsym(tu, "TelephonyRadiosGetVendor") : NULL;
+            struct HwModel m = getModel ? getModel() : (struct HwModel){0xffffffffu, 0xffffffffu, 0xffffffffu};
+            printf("FXLOG FuxiRadio model %u %u %u product %d radio %d vendor %d (lib %d fns %d%d%d%d)\n", m.a, m.b, m.c,
+                   getProduct ? getProduct() : -1, getRadio ? getRadio() : -1, getVendor ? getVendor() : -1, tu != NULL,
+                   getModel != NULL, getProduct != NULL, getRadio != NULL, getVendor != NULL);
+            // 12-10 d4: product 0 on d3. GetHardwareModel returns a pointer to the parsed 12-byte model info; print its bytes, the
+            // hardware config, and the MobileGestalt answers the HardwareModel block may branch on (virtual device / model string).
+            if (getModel) {
+                const uint8_t *info = (const uint8_t *)(uintptr_t)(((uint64_t)m.b << 32) | m.a);
+                printf("FXLOG FuxiRadio info %p:", info);
+                for (int i = 0; info && i < 12; ++i) printf(" %02x", info[i]);
+                printf("\n");
+            }
+            int (*getConfig)(void) = tu ? (int (*)(void))dlsym(tu, "TelephonyRadiosGetHardwareConfig") : NULL;
+            printf("FXLOG FuxiRadio config %d\n", getConfig ? getConfig() : -1);
+            void *mg2 = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+            CFTypeRef (*copyAnswer2)(CFStringRef) = mg2 ? (CFTypeRef (*)(CFStringRef))dlsym(mg2, "MGCopyAnswer") : NULL;
+            for (NSString *key in @[@"IsVirtualDevice", @"IsSimulator", @"HWModelStr", @"HardwarePlatform", @"BoardId", @"ChipID",
+                                    @"ProductType", @"DeviceClassNumber", @"HasBaseband", @"BasebandChipId", @"ReleaseType"]) {
+                CFTypeRef v = copyAnswer2 ? copyAnswer2((__bridge CFStringRef)key) : NULL;
+                printf("FXLOG FuxiRadio mg %s = %s\n", key.UTF8String, v ? [[(__bridge id)v description] UTF8String] : "(null)");
+                if (v) CFRelease(v);
+            }
+            fflush(stdout);
+        }
+        // Claude 12-10 night: libFuxiAppleID's baseband Fake Boot runs inside CommCenter (fuxi-cc=1) and writes its result to
+        // CommCenter's home; its os_log text never reaches this stream. Print the file at 30 s and 90 s, then remove it.
+        for (int round = 0; round < 2; ++round) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (round ? 90 : 30) * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                const char *path = "/private/var/tmp/fuxi-fakeboot.txt";
+                FILE *f = fopen(path, "r");
+                char line[256];
+                int n = 0;
+                while (f && fgets(line, sizeof line, f)) { printf("FXLOG %s", line); ++n; }
+                if (f) fclose(f);
+                printf("FXLOG FuxiFakeBoot file: %d lines at %d s\n", n, round ? 90 : 30);
+                fflush(stdout);
+                if (round) unlink(path);
+            });
+        }
         if (!forPid || !resume || !formatted) {sleep(3600); return 1;}
         static double windowStart;
-        static unsigned windowLines, dropped, seen, kept, printed;
+        static unsigned windowLines, dropped, layoutA, layoutB, seen, kept;
         const double started = now();
-        // flags=0: stream Default/Error/Fault ONLY (omit 0x100 OS_ACTIVITY_STREAM_INFO and 0x20 OS_ACTIVITY_STREAM_DEBUG,
-        // which flooded diagnosticd + fuxi-logdump with ~500k messages and ~10.7 s CPU during boot).
-        void *stream = forPid(-1, 0, ^bool(fx_stream_entry *entry, int error) {
+        // 0x100 | 0x20: process info and log messages (the iOS 17 port's flags)
+        void *stream = forPid(-1, 0x100 | 0x20, ^bool(fx_stream_entry *entry, int error) {
             if (error || !entry) return true;
+            static unsigned raw;
+            if (raw < 3) {   // calibration: the first events raw, whatever their type
+                ++raw;
+                const uint64_t *w = (const uint64_t *)(const void *)entry;
+                printf("FXLOG raw type %#x pid %d w", entry->type, entry->pid);
+                for (unsigned k = 1; k < 16; ++k) printf(" %llx", (unsigned long long)w[k]);
+                printf("\n");
+            }
             if (entry->type != 0x400 && entry->type != 0x480) return true;
             size_t offset = 0;
             const char *path = imagePath(entry, &offset);
             if (!path) return true;
             ++seen;
+            if (seen <= 15) printf("FXLOG path @%zu %.80s\n", offset - 24, path);
             if (!wanted(path)) return true;
-            const char *name = strrchr(path, '/');
-            name = name ? name + 1 : path;
+            if (offset == 52) ++layoutA; else ++layoutB;
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
             ++kept;
-            if (!noisy(text) && urgent(text)) {
-                const double t = now();
-                const double at = t - started;
-                if (t - windowStart >= 1.0) {
-                    if (dropped) printf("FXLOG %9.3f (%u critical lines throttled)\n", at, dropped);
-                    windowStart = t; windowLines = 0; dropped = 0;
-                }
-                if (windowLines < 60u) {
-                    ++windowLines;
-                    ++printed;
-                    printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
-                } else ++dropped;
+            const char *name = strrchr(path, '/');
+            name = name ? name + 1 : path;
+            const double at = now() - started;
+            if (gFile && gFileBytes < kFileCap) {
+                const int n = fprintf(gFile, "%9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
+                if (n > 0) gFileBytes += (size_t)n;
+                fflush(gFile);
             }
+            // console: 25 lines a second; past that only error-like lines, 40 a second at most
+            const double t = now();
+            if (t - windowStart >= 1.0) {
+                if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
+                windowStart = t; windowLines = 0; dropped = 0;
+            }
+            const bool important = urgent(text);
+            // round 79: prioritize FairPlay, Anisette, AuthKit, TLS/trust, activation, and system-app network errors
+            const bool netfp = strstr(text, "FairPlay") || strstr(text, "fairplay") || strstr(text, "Anisette") || strstr(text, "anisette") ||
+                               strstr(text, "ADI") || strstr(text, "adi") || strstr(text, "vmm") || strstr(text, "AES") ||
+                               strstr(text, "AKAppleID") || strstr(text, "AuthKit") || strstr(text, "grandslam") || strstr(text, "gsa") ||
+                               strstr(text, "nsurl") || strstr(text, "CFNetwork") || strstr(text, "nw_") || strstr(text, "NECP") ||
+                               strstr(text, "necp") || strstr(text, "TLS") || strstr(text, "SSL") || strstr(text, "trust") ||
+                               strstr(text, "keychain") || strstr(text, "Keychain") || strstr(text, "keybag") || strstr(text, "AKS") ||
+                               strstr(text, "activation") || strstr(text, "Activation") || strstr(text, "xpc") || strstr(text, "mach") ||
+                               strstr(text, "JSCodeExecution") || strstr(text, "PresenterError") || strstr(text, "LoginAndUpdateAccount") ||
+                               strstr(text, "Absinthe") || strstr(text, "AppleAccount");
+            // claude 12-10: xpc connection churn filled the console during CommCenter start (v19: 1595 lines/s dropped)
+            const bool noise = strstr(text, "PERF: [") || strstr(text, "MediaSafetyNet") || strstr(text, "activating connection:") ||
+                               strstr(text, "invalidated because the current process cancelled");
+            // claude 12-10: any baseband-manager line about boot, modem or firmware goes first (the boot.mod path printed nothing in v19)
+            const bool bbProc = !strcmp(name, "CommCenter") || !strcmp(name, "abm-helper") || !strcmp(name, "CommCenterRootHelper");
+            const bool bbWord = bbProc && (strstr(text, "oot") || strstr(text, "odem") || strstr(text, "irmware") || strstr(text, "BBU") ||
+                                           strstr(text, "ransport") || strstr(text, "aseband"));
+            // claude 12-09: the baseband manager's boot path (BootModule boot_sync / handleTransportIsReady, bootstrap stages) first, so a
+            // burst at CommCenter start no longer pushes those lines off the console.
+            const bool bb = strstr(text, "Baseband state") || strstr(text, "Faking bootup") || strstr(text, "Fake Boot") ||
+                            strstr(text, "Bootup request") || strstr(text, "BootModule") || strstr(text, "Bootstrap") ||
+                            strstr(text, "start stage") || strstr(text, "assetSetId") || strstr(text, "MobileAsset PT") ||
+                            strstr(text, "shouldBoot") || strstr(text, "ResetDetect") || strstr(text, "don't send") ||
+                   /* 12-10: BootControllerLegacy::prepare prints the path it looked in */
+                   strstr(text, "firmware in") || strstr(text, "FW base path") || strstr(text, "Booting modem") || strstr(text, "BBUpdater") ||
+                   strstr(text, "Firmware Path") || strstr(text, "personalized");
+            if (noise) {free(text); return true;}
+            if (bb || bbWord || (netfp && windowLines < 35) || windowLines < 20 || (important && windowLines < 45)) {
+                ++windowLines;
+                printf("FXLOG %9.3f %s[%d] %.600s\n", at, name, entry->pid, text);
+            } else ++dropped;
             free(text);
             return true;
         });
         printf("FXLOG stream %s\n", stream ? "open" : "failed");
         if (!stream) {sleep(3600); return 1;}
         resume(stream);
+        sleep(40); abmFileLogs("t40");   // claude 12-10
+        sleep(60); abmFileLogs("t100");
         for (;;) {
-            sleep(300);
-            printf("FXLOG status: seen %u kept %u printed %u\n", seen, kept, printed);
+            sleep(60);
+            printf("FXLOG status: seen %u kept %u layout %u/%u file %zu bytes\n", seen, kept, layoutA, layoutB, gFileBytes);
         }
     }
 }

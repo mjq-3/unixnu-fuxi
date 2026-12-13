@@ -29,21 +29,18 @@ extern "C" int boot_progress_prepare_scanout(void);
 extern "C" void boot_progress_cancel_scanout(void);
 extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
-extern "C" void sheng_software_aes_probe(void);
-extern "C" volatile int sheng_software_aes_state;
-extern "C" volatile uint32_t native_aes_registered, native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed;
-extern "C" void fuxi_network_stack_probe(void);
-extern "C" volatile int fuxi_netstack_state;
-extern "C" volatile uint32_t fuxi_netstack_opens, fuxi_netstack_props;
 extern "C" void native_keystore_probe(void);
+extern "C" void sheng_software_aes_probe(void);
+extern "C" void sheng_usb_probe(void);
+extern "C" void fuxi_haptics_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
-extern "C" void sheng_thermal_level_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
+extern "C" void sheng_video_probe(void) __attribute__((weak_import));
+extern "C" void fuxi_panic_fb_install(void) __attribute__((weak_import));   // FuxiHwdt.inc.c: panic -> fastboot (claude 12-10)   // VideoProbe.cpp (QcomIris VPU), sheng-video=0 leaves it off
 extern "C" void fuxi_backlight_display_power(bool on);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
-extern "C" void fuxi_wifi_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
@@ -64,10 +61,6 @@ extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint32_t native_dpu_direct_info[16];
-extern "C" volatile uint64_t native_legacy_e1_stats[16];
-extern "C" volatile uint32_t native_gpu_dcvs[15];
-extern "C" volatile uint32_t native_gpu_dcvs_windows[8];
-extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
 extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writes, native_data_persist_syncs,
@@ -76,20 +69,11 @@ extern "C" volatile int native_staged_apps_stage, native_staged_apps_dirs, nativ
                         native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error;
 extern "C" volatile int native_staged_union_stage, native_staged_union_status,
                         native_ls_store_status, native_gestalt_cache_status;
-extern "C" volatile int native_audio_hal_stage, native_audio_hal_status;
-extern "C" volatile int native_appsync_lib_stage, native_appsync_lib_status,
-                        native_appsync_sb_stage, native_appsync_sb_status;
-extern "C" uint32_t cs_text_fixup_parsed, cs_text_fixup_applied;
-extern "C" volatile int32_t native_audio_stats[16], native_audio_service[10],
-                            native_mic_stats[16], native_mic_capture[8];
-#include "ShengAudioAbi.h"
-extern "C" const ShengAudioDiag *sheng_audio_diag(void);
 extern "C" void native_source_storage_mark_internal(void);
 extern "C" void fuxi_stall_diag_tick(unsigned sec);
 extern "C" {extern volatile uint32_t native_wifi_stats[29]; extern volatile uint32_t native_wifi_ep[16]; extern volatile uint32_t native_wifi_mhi[16];}
 extern "C" volatile uint32_t native_touch_contacts, native_touch_hid_reports, native_touch_irq_stats[4];
 extern "C" volatile int native_touch_last_x, native_touch_last_y;
-extern "C" volatile int32_t native_haptics_stats[10];
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -100,29 +84,35 @@ static IOMemoryMap *usbScreenshotMapping;
 static IOBufferMemoryDescriptor *usbScreenshotBuffer;
 static struct qcom_usb_framebuffer usbScreenshotFb;
 
+// 12-11 (Claude): the USB link moves only 2-3 blocks of 192 B a second, so a full 1080x2400 home screen never arrives.
+// Send a small picture instead: the status bar's right corner (signal, Wi-Fi, battery) at half size on top, and the
+// whole screen at 1/20 size below it, enough to tell the Apple logo from the home screen and read the signal bars.
 static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
                                     uint32_t *width, uint32_t *height) {
     const auto *fb = static_cast<const struct qcom_usb_framebuffer *>(cookie);
     if (!fb || !fb->pixels || !rgb || !width || !height || !fb->width || !fb->height) return 0;
-    const size_t rgbBytes = (size_t)fb->width * (size_t)fb->height * 3u;
-    if (capacity < rgbBytes || fb->stride < fb->width * 4u ||
-        (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
+    if (fb->stride < fb->width * 4u || (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
+    const uint32_t cropW = (fb->width * 3u / 10u) & ~1u, cropH = (fb->width / 10u) & ~1u;   // 324x108 on fuxi
+    const uint32_t outW = cropW / 2u, topH = cropH / 2u;                                    // 162x54
+    const uint32_t thumbW = fb->width / 20u, thumbH = fb->height / 20u;                     // 54x120
+    if (!outW || !topH || !thumbW || !thumbH || thumbW > outW || cropW > fb->width || cropH > fb->height) return 0;
+    const uint32_t outH = topH + thumbH;
+    if (capacity < (size_t)outW * outH * 3u) return 0;
     // When DPU direct scanout is active, copy the live IOSurface into boot memory first.
     native_legacy_direct_snapshot();
-    uint8_t *dst = rgb;
-    for (uint32_t y = 0; y < fb->height; ++y) {
-        const volatile uint8_t *row = fb->pixels + (size_t)y * fb->stride;
-        for (uint32_t x = 0; x < fb->width; ++x) {
-            const uint8_t b = row[x * 4u + 0u];
-            const uint8_t g = row[x * 4u + 1u];
-            const uint8_t r = row[x * 4u + 2u];
-            *dst++ = r;
-            *dst++ = g;
-            *dst++ = b;
-        }
-    }
-    *width = fb->width;
-    *height = fb->height;
+    auto put = [&](uint32_t ox, uint32_t oy, uint32_t sx, uint32_t sy) {
+        const volatile uint8_t *px = fb->pixels + (size_t)sy * fb->stride + (size_t)sx * 4u;
+        uint8_t *d = rgb + ((size_t)oy * outW + ox) * 3u;
+        d[0] = px[2]; d[1] = px[1]; d[2] = px[0];
+    };
+    for (size_t i = 0; i < (size_t)outW * outH * 3u; ++i) rgb[i] = 0;
+    const uint32_t cropX = fb->width - cropW;
+    for (uint32_t y = 0; y < topH; ++y)
+        for (uint32_t x = 0; x < outW; ++x) put(x, y, cropX + x * 2u, y * 2u);
+    for (uint32_t y = 0; y < thumbH; ++y)
+        for (uint32_t x = 0; x < thumbW; ++x) put(x, topH + y, x * 20u + 10u, y * 20u + 10u);
+    *width = outW;
+    *height = outH;
     return 1;
 }
 static IORegistryEntry *unitScaleChosen;
@@ -233,6 +223,7 @@ __attribute__((noinline)) void native_legacy_display_checkpoint(void) {
 __attribute__((noinline)) void native_legacy_gop_mapping_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 __attribute__((noinline)) void native_legacy_client_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 
+extern "C" void fuxi_cpufreq_display_power(bool on);
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
     native_legacy_pm_stage = stage;
     native_legacy_pm_status = status;
@@ -244,7 +235,6 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
             fuxi_backlight_display_power(ordinal != 0);
             fuxi_cpufreq_display_power(ordinal != 0);
             fuxi_gpu_display_power(ordinal != 0);
-            fuxi_wifi_display_power(ordinal != 0);
         }
     }
 }
@@ -568,6 +558,7 @@ __attribute__((noreturn, noinline)) void native_legacy_backend_guard(unsigned sl
 }
 
 void native_legacy_display_probe(void) {
+    if (&fuxi_panic_fb_install) fuxi_panic_fb_install();
     if (native_legacy_stage) return;
     native_legacy_stage = 1;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -631,51 +622,6 @@ static void fuxiDpuDiagLog(unsigned sec) {
           native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
 }
 
-static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
-    IOService *root = IOService::getServiceRoot();
-    const UInt32 busy = root ? root->getBusyState() : 0;
-    if (!busy) {
-        if (!quietReported) {
-            quietReported = true;
-            printf("[fuxi-iokit t=%us] quiet (busy=0) aes=%d(reg=%u kat=%u nonce=%u ops=%u) netstack=%d(open=%u prop=%u)\n",
-                   sec, sheng_software_aes_state, native_aes_registered,
-                   native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed,
-                   fuxi_netstack_state, fuxi_netstack_opens, fuxi_netstack_props);
-        }
-        return;
-    }
-    quietReported = false;
-    char line[384];
-    int at = snprintf(line, sizeof(line), "[fuxi-iokit t=%us] busy=%u aes=%d(reg=%u kat=%u):",
-                      sec, (unsigned)busy, sheng_software_aes_state,
-                      native_aes_registered, native_aes_kat_status);
-    unsigned shown = 0;
-    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
-        while (OSObject *object = it->getNextObject()) {
-            IOService *service = OSDynamicCast(IOService, object);
-            if (!service || !service->getBusyState()) continue;
-            bool busyChild = false;
-            if (OSIterator *children = service->getChildIterator(gIOServicePlane)) {
-                while (OSObject *child = children->getNextObject()) {
-                    IOService *c = OSDynamicCast(IOService, child);
-                    if (c && c->getBusyState()) { busyChild = true; break; }
-                }
-                children->release();
-            }
-            if (busyChild) continue;
-            if (at < (int)sizeof(line) - 2) {
-                at += snprintf(line + at, sizeof(line) - at, " %s(%s,%u,%c)",
-                               service->getName(), service->getMetaClass()->getClassName(),
-                               (unsigned)service->getBusyState(),
-                               (service->getState() & kIOServiceMatchedState) ? 'm' : '-');
-            }
-            if (++shown >= 8) break;
-        }
-        it->release();
-    }
-    printf("%s\n", line);
-}
-
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
     unsigned interval = 10;
@@ -685,11 +631,9 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
     if (interval > 60) interval = 60;
     IOSleep(35000);
     unsigned sec = 35;
-    bool quietReported = false;
     // Sample every 10 s during initial boot bring-up (first 6 rounds), then relax to 30 s in steady state.
     for (unsigned round = 0; ; ++round) {
         if (!customInterval && round == 6) interval = 30;
-        fuxiLogIokitBusy(sec, quietReported);
         fuxi_stall_diag_tick(sec);
         // fuxi probe: WiFi bring-up state (WifiProbe.cpp stats/endpoint/MHI words, layouts documented there).
         printf("[fuxi-wifi t=%us] st=%d link=%x id=%x ms=%u | ep=%d %x %x | mhi=%d %x %x %x %x %x %x %x\n", sec,
@@ -698,45 +642,10 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
                native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
         const volatile uint32_t *d = native_legacy_direct;
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d/%d)\n",
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
-               d[0], d[9], d[11], d[12], d[13],
-               (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
-        {
-            char gbuf[224];
-            snprintf(gbuf, sizeof gbuf,
-                     "[fuxi-snap-gpu t=%us] dcvs L%u chg=%u err=%u busy=%u%% tb=%u wb=%u max=%uus@%uM | latch late=%u max=%uus avg=%uus fb=%u | e1 q=%llu fb=%llu cont=%llu/%lluus irq=%llu to=%llu | gq=%llu/%llu/%llu",
-                     sec,
-                     native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
-                     native_gpu_dcvs[13], native_gpu_dcvs[14],
-                     native_gpu_dcvs_windows[4], native_gpu_dcvs_windows[5],
-                     d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[7],
-                     (unsigned long long)native_legacy_e1_stats[1], (unsigned long long)native_legacy_e1_stats[5],
-                     (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[8],
-                     (unsigned long long)native_legacy_e1_stats[12], (unsigned long long)native_legacy_e1_stats[13],
-                     (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[1],
-                     (unsigned long long)native_adreno_fence_wake[2]);
-            printf("%s\n", gbuf);
-        }
-        {
-            const ShengAudioDiag *dg = sheng_audio_diag();
-            char abuf[256];
-            snprintf(abuf, sizeof abuf,
-                     "[fuxi-audio t=%us] hal_mnt=%d/%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d amps=%#x svc=%d(o=%d m=%d) | mic=%d(id=%#x cap=%d/%d pk=%d) | hal(ld=%u wr=%u vol=%u/%u clk=%u)",
-                     sec, native_audio_hal_stage, native_audio_hal_status,
-                     cs_text_fixup_parsed, cs_text_fixup_applied,
-                     native_appsync_lib_stage, native_appsync_lib_status,
-                     native_appsync_sb_stage, native_appsync_sb_status,
-                     (int)native_audio_stats[0], (unsigned)native_audio_stats[6],
-                     (int)native_audio_service[0], (int)native_audio_service[1], (int)native_audio_service[5],
-                     (int)native_mic_stats[0], (unsigned)native_mic_stats[9],
-                     (int)native_mic_capture[0], (int)native_mic_capture[3], (int)native_mic_capture[5],
-                     dg ? (unsigned)dg->loads : 0u, dg ? (unsigned)dg->writes : 0u,
-                     dg ? (unsigned)dg->volume_milli : 0u, dg ? (unsigned)dg->volume_sets : 0u,
-                     dg ? (unsigned)dg->host_clock : 0u);
-            printf("%s\n", abuf);
-        }
+               d[0], d[9], d[11], d[12], d[13]);
         IOSleep(interval * 1000u);
         sec += interval;
     }
@@ -793,14 +702,13 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
 }
 
 void native_legacy_display_late_probe(void) {
-    // First: register SoftwareAES (IOAESAccelerator) for AppleImage4 /defaults matching
-    // and IONetworkStack so configd's InterfaceNamer opens it and publishes IOKit quiet.
-    sheng_software_aes_probe();
-    fuxi_network_stack_probe();
     {
         thread_t thread = nullptr;
         if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
+    sheng_software_aes_probe();
+    sheng_usb_probe();
+    fuxi_haptics_probe();
     native_keystore_probe();
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
@@ -849,12 +757,12 @@ void native_legacy_display_late_probe(void) {
                     OSData *data = OSData::withBytes(type, sizeof(type));
                     if (displayTreeParent && data && nub->setProperty("device_type", data)) {
                         // Xiaomi 13 (fuxi) 6.36" panel active width is 66.28 mm (1080x2400 -> 414 ppi,
-                        // 1125x2436 -> 431 ppi, 1206x2622 V57AP native canvas -> 462 ppi). NativeLegacyDisplay::getDotPitch()
-                        // reads 4-byte LE "dot-pitch" from its provider nub so IOMFB, MobileGestalt main-screen-pitch,
+                        // 1125x2496 canvas -> 431 ppi). NativeLegacyDisplay::getDotPitch() reads 4-byte
+                        // LE "dot-pitch" from its provider nub so IOMFB, MobileGestalt main-screen-pitch,
                         // and UIScreen._nativePointsPerMillimeter (UIKeyboardDockView globe placement) match hardware.
-                        unsigned canvasW = 1206;
+                        unsigned canvasW = 1125;
                         PE_parse_boot_argn("fuxi-canvas", &canvasW, sizeof(canvasW));
-                        if (canvasW != 1080 && canvasW != 1125 && canvasW != 1170 && canvasW != 1206) canvasW = 1206;
+                        if (canvasW != 1080 && canvasW != 1125 && canvasW != 1170 && canvasW != 1206) canvasW = 1125;
                         const uint32_t dotPitch = (canvasW * 254u + 331u) / 663u;
                         if (OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch))) {
                             nub->setProperty("dot-pitch", pitchData);
@@ -927,7 +835,6 @@ void native_legacy_display_late_probe(void) {
                                 thread_deallocate(stallDiag);
                         }
                         sheng_thermal_probe();
-                        sheng_thermal_level_probe();
                         sheng_cpufreq_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").
@@ -935,6 +842,8 @@ void native_legacy_display_late_probe(void) {
                         for (unsigned tick = 0; tick < 32 && !native_gpu_probe_done && native_gpu_metal_stage < 5; ++tick) {
                             IOSleep(250);
                         }
+                        // round 70: the iris VPU and VideoToolbox's paravirtualized decoder host (sheng's QcomIris, same SM8550 VPU)
+                        if (sheng_video_probe) sheng_video_probe();
                         // Mark any asynchronously-published UFS block storage windows as Internal before userspace starts.
                         native_source_storage_mark_internal();
                         // Bring up Xiaomi 13 ST FTM5 touch controller and V57AP IOHIDDevice digitizer before backboardd starts.

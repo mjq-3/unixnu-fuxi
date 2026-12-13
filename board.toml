@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi", "QcaBluetooth"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -34,7 +34,6 @@ archives = [
   "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-usb-debug.py",
   "device:scripts/build-fuxi-touch-hid-27.py",
-  "device:scripts/build-fuxi-usb-27.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -102,53 +101,59 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 185
+size_mib = 160
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
 text_fixups = [
+  # fuxi round 61: VirtualAudio (24A446) fails the built-in speaker route with "HAL Speaker Protection is missing" because this board has
+  # no closed-loop speaker protection (no Thiele-Small data, no AOP). The check result's branch to the failure is removed in the three
+  # routing handlers: Playback (0x1460b4 tbz w19 -> nop), PlaybackAndRecord (0x10e6e4 tbnz x0,#32 -> b +0xc0), Broadcast (0x35ae74 tbz w0 -> nop).
+  # round 67: with the speaker on Device_Speaker_Aspen, VirtualAudio's own speaker-protection audit calls std::terminate when a VAD is
+  # routed to the speaker without protection (audiomxd crash loop, stuck Apple logo). Its branch to that path (0x173350 cbnz) is removed.
+  # round 62: with the check skipped, Playback then demands HAL-owned read-only volume (kHardwareOnlyReadOnly, the HAL speaker protection's
+  # volume mode) and throws a precondition failure; that comparison's branch to the throw (0x1464e0 b.ne) is removed too.
+  # fuxi haptics step 1 (Claude 2026-12-08): with acoustic-id 8023 back, the four speaker-protection fixups above are restored as in round 94.
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  # VirtualAudio 0x31c330 caches "spatial/cinematic recording capable" = helper() && (acoustic-id >> 4) > 500; 8023 >> 4 = 501, so with
+  # acoustic-id 8023 RoutingSettings_N71 (0x395c54, called from 0x1a13f0) builds the spatial-recording subport and throws
+  # "cinematicRecordingDSPList && Need a valid DSP config for spatial recording" (0x395e10, the round 94 silence). Its cached load
+  # (0x31c354 ldrb w0,[x19,#0x590]) becomes mov w0,#0: all three callers take Apple's "not capable" path (subport nullptr).
+  "VirtualAudio,31c354,60425639,00008052",
+  # merged from Mrioosts/UniXNU-fuxi (549ed16, f11809b): the keyboard's dictation availability notification loop
+  # (100% CPU / 1 GB on every keyboard open). UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]: tbnz -> b.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # -[UIDictationController init]: take Apple's !isDictationAvailable early return-nil path.
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # -[UIDictationController postNotificationName:userInfo:]: return before re-entering the dock controller / search bar.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
   # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
   # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
   # validation instead of raising CASecureIndicatorLayerInvalidName.
   "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
-  # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
-  # (VA 0x18508e65c, dyld_shared_cache_arm64e.01+0x4c8e65c): change tbnz w23, #0, +0x20 (17010037)
-  # to unconditional b +0x20 (08000014) so querying dictation language state never triggers
-  # recursive write-on-read kbd preference broadcasts.
-  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
-  # V57AP (iPhone 17) UIKitCore -[UIDictationController init]
-  # (VA 0x184b02038, dyld_shared_cache_arm64e.01+0x4702038): change cbz w0, +0x258 (c0120034)
-  # to unconditional b +0x258 (96000014) to take Apple's existing !isDictationAvailable early
-  # return-nil path (avoids spawning _UIDictationTelephonyMonitor against disabled CommCenter,
-  # localspeechrecognition/AFDictationConnection, and the UIKeyboardDictationAvailabilityDidChangeNotification
-  # storm that locks SpringBoard/Spotlight/Preferences/SearchBar main threads when the keyboard opens).
-  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
-  # V57AP (iPhone 17) UIKitCore -[UIDictationController postNotificationName:userInfo:]
-  # (VA 0x1850191dc, dyld_shared_cache_arm64e.01+0x4c191dc): change tbnz w0, #0, +0x68 (40030037)
-  # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
-  # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
-  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
-  # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
-  # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
-  # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
-  # PlaybackAndRecord (0x10e468 tbz w9 -> nop, plus volume-mode 0x10e6e4 tbnz x0,#32 -> b +0xc0),
-  # and Broadcast (0x35ae74 tbz w0 -> nop), plus the Device_Speaker_Aspen speaker-protection
-  # audit terminate guard (0x173350 cbnz -> nop) and Playback's kHardwareOnlyReadOnly
-  # volume-mode precondition check (0x1464e0 b.ne -> nop).
-  "VirtualAudio,1460b4,73170036,1f2003d5",
-  "VirtualAudio,10e468,49140036,1f2003d5",
-  "VirtualAudio,10e6e4,000600b7,30000014",
-  "VirtualAudio,35ae74,c0010036,1f2003d5",
-  "VirtualAudio,173350,801d0035,1f2003d5",
-  "VirtualAudio,1464e0,81870054,1f2003d5",
-  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix:
-  # 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
-  # otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
-  # causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
-  # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
-  # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
-  "VirtualAudio,31caac,f80a0994,000080d2",
+  # Claude 12-11 (route A, hakios-m0 doc 1.4): capabilities::abs::shouldBoot() in libTelephonyCapabilities (24A446 VA 0x1cd3b23f0,
+  # file offset 0x4fb23f0 in subcache .19) returns 0 (mov w0,#0; ret), so BootModule::boot_sync takes Apple's "Faking bootup" path.
+  "dyld_shared_cache_arm64e.19,4fb23f0,28f60cf008211f91,00008052c0035fd6",
+  # Claude 12-11 (Gemini 12:05 plan, step 1): capabilities::abs::shouldBlockResets() in libTelephonyCapabilities (24A446 VA 0x1cd3b2448,
+  # file offset 0x4fb2448 in subcache .19) returns 1 (mov w0,#1; ret), so kCarrierBundleChange and Crash Recovery resets are blocked (test only).
+  "dyld_shared_cache_arm64e.19,4fb2448,28f60cf008411f91,20008052c0035fd6",
+  # Claude 12-12: CommCenter (24A446) handleiRatChanged drops the kDataContextBB data iRat event when the baseband is not online yet
+  # (13.9 s, ours comes online at 14.7 s) and never re-sends it, so every activateConnection says "context is not assigned".
+  # The branch into the online check (0x10008e1dc cbz w8) becomes a nop: the event is always handled.
+  "CommCenter,8e1dc,68040034,1f2003d5",
+  # Claude 12-12 23:30: triggeriRatChangeEvent (transport manager override, 0x100c8c5a0) only re-sends an appType whose
+  # transport changed (b.eq at 0x100c8c63c skips equal +0x38/+0x3c), so a lost kiRatTypeData event is never re-sent (cc1: only VoLTE).
+  # The b.eq becomes a nop: the override re-sends every appType, data included, once the baseband is online.
+  "CommCenter,c8c63c,20040054,1f2003d5",
+  # Claude 12-13: the two Internet PDP postponement guards (hakios Q2 20-byte signature, same gate as upstream coachz_cellular_compat.py
+  # on 21H461): if the activation model is not activated and requiresPostponement() (vtable +0x1d8) is true they set *reason=-2 and
+  # block the Internet context. Without an Apple postponement ticket that is always the case, so the cbz becomes b +0x10 (never block).
+  "CommCenter,93504,80000034,04000014",
+  "CommCenter,96390,80000034,04000014",
 ]
 kernel_args = [
   "debug=0x14e",
@@ -156,15 +161,15 @@ kernel_args = [
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
   "armcpu-edge=1",
-  "edge-prime-cpu=7",
+  # edge-prime-cpu=7 dropped: TUNABLE default is 7
   "jetsam-min-mb=128",
   "native-source-storage=1",
   "native-ufs-root=1",
-  "vermeer-root-partition=unixnu",
   "data-persist=2",
   "owner-staged-apps=1",
   "-apfs_shared_datavolume",
@@ -178,10 +183,12 @@ kernel_args = [
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=3",
   "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  "vsync=60",
+  "vsync=120",
+  "vsync-fixed=1",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
@@ -194,23 +201,24 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "usb=1",
+  # 12-09 Claude: one GPU ring. With the default two (gpu-preempt=2) a ring switch that does not finish in 1 s marks preemption
+  # dead (reason 2) and restarts the GPU: a 1.1-1.5 s stall in 3 of ~12 scripted-swipe runs; 0 of 5 with gpu-preempt=0, frames unchanged.
+  "gpu-preempt=0",
+  "qcom-usb-debug=1",
+  "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
   "buttons=1",
   "backlight=1",
   "wifi=5",
+  "wifi-aj=1",
   "touch-hid=1",
   "thermal=1",
+  # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
   "bluetooth=1",
-  "appsync=1",
-  "sheng-ipa-fw=1",
-  "sheng-ipa-hw=1",
-  "fuxi-ipa-smp2p=1",
-  "fuxi-ipa-hs=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
@@ -241,20 +249,19 @@ packed_data_ramdisk = true
 persistent_data = true
 
 [userdata]
-# Dedicated 140 GiB "unixnu" GPT partition (sda33, 4096-byte LBAs) carved at the
-# tail of LUN 0 (124331008 sectors) on 512 GB Xiaomi 13 (fuxi) for ~15.5 GiB
-# read-only root + 119 GiB (127.78 GB -> 128 GB in Settings) persistent APFS Data
-# + 1 GiB log reserve, keeping Android's userdata (sda32, 3110976..87630591) separate.
-first_lba = 87630592
-last_lba = 124331002
+# Local change (256 GB fuxi, no "unixnu" partition): root image and persistent Data go to Android's userdata
+# partition (fastboot partition-size:userdata 0x3804BBB000, 4096-byte LBAs); first_lba from the 512 GB layout, only
+# the capacity is checked by the userdata step.
+first_lba = 3110976
+last_lba = 61850618
 lba_bytes = 4096
 
 [adt.root.string]
-"serial-number" = "LQPF2FPNR6"
+"serial-number" = "HPXHP9DMWR"
 "mlb-serial-number" = "HPX244600QXFUXI17"
-"model-number" = "MG484"
-"region-info" = "LL/A"
-"regulatory-model-number" = "A3258"
+"model-number" = "MG6X4"
+"region-info" = "CH/A"
+"regulatory-model-number" = "A3521"
 
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
@@ -275,22 +282,27 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
-# Match real iPhone 17 V57AP native 1206x2622 @3x (402x874 pt, subtype 2622) so FrontBoard/UIKit
-# runs all third-party apps full-screen without Classic Mode letterboxing; SM8550 DPU VIG0 QSEED4
-# hardware-downscales 1206x2622 -> 1080x2400 at zero CPU/GPU overhead.
-"artwork-device-subtype" = 2622
-# Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
-# Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
-"ui-reachability" = 1
-"ui-pip" = 1
+# merged from Mrioosts/UniXNU-fuxi (e27f9ab): lay out 1080x2400 @3x (360x800 pt) as the iPhone 375x812 pt (2436) geometry instead of
+# V57AP's 402x874 pt (2622), so the status bar, widgets and SpringBoard are not squeezed; scanout stays 1:1.
+"artwork-device-subtype" = 2436
 
-[adt.product.bytes]
-# Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt
-# (DisplayCornerRadius): 8-byte LE { u32 numerator, u32 denominator }.
-# Stock V57AP is 62/1 = 62 pt, which exposes black corner triangles during
-# SpringBoard app-launch/switcher transitions on the smaller physical bezel.
-# 24/1 = 24 pt = 72 px @3x aligns MobileGestalt, SpringBoard, FrontBoard and UIKit.
-"display-corner-radius" = "1800000001000000"
+# fuxi baseband step 1 (Claude 2026-12-08): launchd loads the cellular CommCenter job only when the device tree has /baseband
+# (_LimitLoadToDeviceTree baseband). Without it CommCenter never starts (stage 7 v4 log: "FUXI_DT: /baseband is NOT in the device
+# tree", "CommCenter is NOT running at 120 s", "0 host NAS clients") and AppleBaseband reports "config MISSING".
+# Values verbatim from Apple's own iOS 27 DeviceTree.v57ap.im4p (24A446, sha f529f752..., the profile's fetched DeviceTree):
+# /baseband device_type, compatible, class, config, default-options; /product baseband-chipset = mav25. Apple's GPIO/PMU/SPMI
+# function-* and phandle properties are left out: they point at Apple hardware fuxi does not have.
+# UniXNU's devicetree.py emits only defaults/options/product/buttons, so the workflow adds 'baseband' to that list.
+[adt.baseband.string]
+device_type = "baseband"
+compatible = "baseband,n41"
+
+[adt.baseband.u32]
+class = 3
+"default-options" = 4
+
+[adt.baseband.bytes]
+config = "fa000000f401000000000000e8030000640000006400000000000000000000000000000064000000"
 
 [adt.buttons.string]
 compatible = "buttons"

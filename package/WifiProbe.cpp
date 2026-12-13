@@ -79,10 +79,10 @@ volatile uint32_t native_wifi_mhi[16];
 // Milliseconds since the download started when: [0] the buffers were ready, [1] Data firmware was found, [2] the image was read, [3] the SMMU stream was mapped,
 // [4] the boot loader was started, [5] the contexts were programmed, [6] the run ended.
 volatile uint32_t native_wifi_mhi_ms[8];
-// The WiFi module's messages: compact rings kept small for V57AP native __DATA budget (fuxi prints notes to serial).
-char native_wifi_text[16][112]; volatile uint32_t native_wifi_text_n;
+// The WiFi module's messages: a ring of 64 lines (round 70: was 512, the kernel __DATA had no room for the VPU), newest at native_wifi_text_n - 1.
+char native_wifi_text[64][112]; volatile uint32_t native_wifi_text_n;
 // The same messages of level 6 and below (notices, warnings, errors) in a ring of their own, which the driver's debug lines do not push out.
-char native_wifi_note[16][112]; volatile uint32_t native_wifi_note_n;}
+char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;}
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
@@ -629,7 +629,7 @@ void endpointLinkSetup(uint64_t sinkAddress) {
 // ---- Stage 6: the WiFi module (Ath12kWifi) on this board. It does its own chip power-up, MHI boot, QRTR/QMI and driver start; the board provides
 // register access, configuration space, DMA memory from the endpoint's SMMU window, Data firmware files, a clock and a log.
 // The block table is allocated once, at the first start (a static table would sit in the kernel's __DATA).
-constexpr unsigned kArenaBlocks = 16384;
+constexpr unsigned kArenaBlocks = 32768;
 struct Arena {uint8_t *va; uint64_t iova; size_t bytes; struct Block {uint32_t off, size; bool used;} *blocks; unsigned count; size_t used, peak; unsigned failures;} gArena;
 bool arenaInit() {
     if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || !native_ufs_extra_bytes) return false;
@@ -709,9 +709,13 @@ uint64_t pNowNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_ti
 uint64_t pBootNs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns;}
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 uint64_t pNow() {return pNowNs() / 1000000;}
-void pSleep(unsigned ms) {IOSleep(ms);}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
+void msiWait(unsigned ms);
+void pSleep(unsigned ms) {
+    if (gMsiAttached && ms > 0) msiWait(ms);
+    else IOSleep(ms);
+}
 void pPoll() {
     nw_wifi_irq_mode(gMsiAttached);
     const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
@@ -742,7 +746,7 @@ void pLog(int level, const char *line) {
     recent[0] = h;
     const uint64_t now = pNow();
     if (!first) first = now;
-    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 16;
+    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 64;
     snprintf(native_wifi_text[i], sizeof native_wifi_text[i], "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
     // fuxi probe: this board has no sheng log reader; the notes (level <= 6, first 400) also go to the serial console.
     // Keep level <= 6 operational logs on serial without letting level 7 regd/beacon chatter exhaust the cap.
@@ -754,7 +758,7 @@ void pLog(int level, const char *line) {
                           : (level <= 6 && fuxiPrinted++ < 4000))
         printf("[fuxi-wifi] %s\n", native_wifi_text[i]);
     if (level <= 6) {
-        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 16;
+        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 128;
         memcpy(native_wifi_note[j], native_wifi_text[i], sizeof native_wifi_note[j]);
     }
     // when the driver reports a command stuck: what the root port saw (device status, link, advanced error reporting)
@@ -1258,7 +1262,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 2000000) {
+        } else if (pNowNs() - sliceStarted >= 4000000) {
             // Let ready network/input threads run between sustained batches.
             // This checks pending preemption without adding a fixed sleep.
             thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();

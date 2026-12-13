@@ -53,8 +53,9 @@ volatile uint32_t native_thermal_lmh[3][8];
 volatile int32_t native_thermal_limit[3][8];
 // Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
 uint64_t sheng_cpu_idle_mach(int cpu);
-extern volatile uint32_t sheng_thermal_pressure_level;
-void sheng_thermal_level_tick(void);
+// fuxi: upstream #171 ThermalLevel.cpp (thermal-level=1) is not ported yet; the fused pressure level stays 0 so
+// ThermalPolicy.h falls back to its TSENS temperature curves only. No weak import of an undefined symbol.
+static const uint32_t kFuxiThermalPressureLevel = 0u;
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
@@ -195,20 +196,14 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     }
     gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
     gBoostSnap.mem_mc = native_thermal_mc[1][9];
-    gBoostSnap.pressure_level = __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE);
+    gBoostSnap.pressure_level = kFuxiThermalPressureLevel;
     IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
-    unsigned tickAccumMs = 500u;
     for (;;) {
         IOSleep(gPeriodMs);
         sheng_thermal_sample();
-        tickAccumMs += gPeriodMs;
-        if (tickAccumMs >= 500u) {
-            tickAccumMs = 0u;
-            sheng_thermal_level_tick();
-        }
     }
 }
 

@@ -103,6 +103,8 @@ bool spmiWrite(int apid, uint8_t addr, uint8_t value) {
     return spmiWait(ch);
 }
 
+bool gBoostOn;
+
 void hwStopLocked() {
     if (!gReady) return;
     (void)spmiWrite(gApidCfg, kHapCfgSpmiPlay, 0x00);
@@ -123,10 +125,14 @@ void hwPlayLocked(uint32_t amp, uint32_t duration_ms) {
 
     if (!gPlaying) {
         (void)spmiWrite(gApidCfg, kHapCfgFaultClr, 0x07);
+        // claude 12-08 (crisp): hBoost is never switched off by this driver (qcom-hv-haptics keeps it on for 2 s after a stop,
+        // BOOST_VREG_OFF_DELAY_SECONDS). The PBS "on" request is still sent on every start (two SPMI writes, in case the PMIC
+        // dropped it), but the 2 ms wait for the rail only before the first play, not on every tap.
         if (gApidSdam >= 0) {
             (void)spmiWrite(gApidSdam, kPbsArgReg, kHapVregOnVal);
             (void)spmiWrite(gApidSdam, kPbsTrigSetReg, 0x01);
-            IODelay(2000);
+            if (!gBoostOn) IODelay(2000);
+            gBoostOn = true;
         } else if (gApidHbst >= 0) {
             (void)spmiWrite(gApidHbst, kHapHbstVregEn, 0x80);
         }
@@ -214,7 +220,12 @@ bool initHardware() {
     }
 
     const bool isHv = (hwCfg & 0x02u) != 0;
-    const uint8_t vmaxReg = (uint8_t)(kFuxiVmaxMv / (isHv ? 50u : 32u));
+    // claude 12-08 (crisp): fuxi-hap-vmax-mv=<mV> for A/B on short taps; default the DT's 1200 mV, never above 2000 mV.
+    unsigned vmaxMv = kFuxiVmaxMv;
+    (void)PE_parse_boot_argn("fuxi-hap-vmax-mv", &vmaxMv, sizeof vmaxMv);
+    if (vmaxMv < 600u) vmaxMv = 600u;
+    if (vmaxMv > 2000u) vmaxMv = 2000u;
+    const uint8_t vmaxReg = (uint8_t)(vmaxMv / (isHv ? 50u : 32u));
     const uint32_t tlraCode = kFuxiTlraUs / 5u;  // 1176 = 0x498
 
     bool ok = true;
@@ -223,11 +234,17 @@ bool initHardware() {
         sdamOk = spmiWrite(gApidSdam, kPbsArgReg, kHapVregOnVal) &&
                  spmiWrite(gApidSdam, kPbsTrigSetReg, 0x01);
         IOSleep(5);
+        gBoostOn = sdamOk;   // claude 12-08 (crisp): the first tap need not trigger it again
     }
     ok = ok && spmiWrite(gApidCfg, kHapCfgFaultClr, 0x07);
     ok = ok && spmiWrite(gApidCfg, kHapCfgVmax, vmaxReg);
     ok = ok && spmiWrite(gApidCfg, kHapCfgDrvWfSel, 0x01);      // WF_SINE = 1, 2's complement
-    ok = ok && spmiWrite(gApidCfg, kHapCfgBrakeMode, 0x41);     // open-loop brake, WF_SINE = 1
+    // claude 12-08 (crisp): BRAKE_MODE bits 7:6 (qcom-hv-haptics: OL 0, CL 1, PREDICT 2, AUTO 3; its DT default is AUTO), sine gain
+    // x1, BRAKE_WF_SEL WF_SINE = 1. The old 0x41 was CL_BRAKE with no brake samples written: no braking, a soft tap with a tail.
+    unsigned brake = 3;
+    (void)PE_parse_boot_argn("fuxi-hap-brake", &brake, sizeof brake);
+    if (brake > 3) brake = 3;
+    ok = ok && spmiWrite(gApidCfg, kHapCfgBrakeMode, (uint8_t)(brake << 6 | 0x01u));
     ok = ok && spmiWrite(gApidCfg, kHapCfgTlraOlHigh, (uint8_t)((tlraCode >> 8) & 0x0fu));
     ok = ok && spmiWrite(gApidCfg, kHapCfgTlraOlLow, (uint8_t)(tlraCode & 0xffu));
     ok = ok && spmiWrite(gApidCfg, kHapCfgVsetCfg, 0x00);       // internal hBoost VREG_RDY
@@ -267,17 +284,36 @@ void initThread(void *, wait_result_t) {
 }
 }  // namespace
 
-static uint32_t gSetCalls = 0;
-/* [fuxi-snap-io] telemetry that package/LegacyDisplayProbe.cpp reads:
- * [0] stage, [1..3] config/pattern/boost APIDs, [4] cfg_rev2<<8|ptn_rev2,
- * [5] is_hv|clamp_5v<<1|fault<<8, [6] taps_ok, [7] pulses_ok, [8] errors,
- * [9] last_rc. FuxiHapticsProbe.cpp used to declare these; this driver replaced it
- * and never carried the array over. */
-extern "C" volatile int32_t native_haptics_stats[10];
-
+static uint32_t gSetCalls = 0, gSetMaxAmp = 0;
+// fuxi 2026-12-08 (Claude), stage 8 "no felt haptics": the HAL sends the Actuator stream's block peak (0..127) for 16 ms blocks.
+// iOS UI taps are short transients, so most requests are one or two 16 ms blocks at a fraction of full scale (amp 14..83 seen);
+// on the PM8550B LRA (175 Hz, 5.9 ms period, 1200 mV vmax) that is two or three cycles at a low level and is not felt, while the
+// 250 ms full-scale boot pulse is. Shape each request: gain (fuxi-hap-gain, percent, default 200), a floor for any non-zero
+// request (fuxi-hap-floor, default 64 = half scale) and a minimum duration (fuxi-hap-min-ms, default 15 ms since 12-08, was 30 ms, about five cycles,
+// enough for the LRA to ring up). fuxi-hap-gain=100 fuxi-hap-floor=1 fuxi-hap-min-ms=10 gives the old behaviour.
+static uint32_t hapArg(const char *name, uint32_t fallback) {
+    uint32_t v = 0;
+    return PE_parse_boot_argn(name, &v, sizeof v) ? v : fallback;
+}
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
     if (!gReady || !gLock) return -1;
-    if (gSetCalls < 12) IOLog("[fuxi-haptics] set #%u amp=%u dur=%u\n", gSetCalls, amp, duration_ms);
+    static uint32_t gain = 0, floorAmp = 0, minMs = 0;
+    if (!gain) {
+        gain = hapArg("fuxi-hap-gain", 200); if (!gain) gain = 100;
+        floorAmp = hapArg("fuxi-hap-floor", 64); if (floorAmp > 0x7fu) floorAmp = 0x7fu;
+        minMs = hapArg("fuxi-hap-min-ms", 15); if (minMs > 250) minMs = 250;   // claude 12-08 (crisp): was 30
+    }
+    const uint32_t asked = amp;
+    if (amp) {
+        amp = amp * gain / 100u;
+        if (amp < floorAmp) amp = floorAmp;
+        if (amp > 0x7fu) amp = 0x7fu;
+        if (duration_ms < minMs) duration_ms = minMs;
+    }
+    if (asked > gSetMaxAmp) gSetMaxAmp = asked;
+    // The first 12 requests, then one line per 64 so later UI taps are visible without flooding the debug port.
+    if (gSetCalls < 12 || (gSetCalls & 63) == 0)
+        IOLog("[fuxi-haptics] set #%u amp=%u->%u dur=%u (max asked %u)\n", gSetCalls, asked, amp, duration_ms, gSetMaxAmp);
     ++gSetCalls;
     IOLockLock(gLock);
     hwPlayLocked(amp, duration_ms);
@@ -287,7 +323,6 @@ extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
 }
 
 extern "C" void fuxi_haptics_probe(void) {
-    native_haptics_stats[0] = 1;
     unsigned disable = 0;
     if (PE_parse_boot_argn("no-haptics", &disable, sizeof disable) && disable) return;
     thread_t th = nullptr;

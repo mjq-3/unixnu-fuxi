@@ -21,29 +21,22 @@ on:
         description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
         type: boolean
         default: false
-      usb_debug:
-        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
-        type: boolean
-        default: false
-      absinthe_relay:
-        description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
-        type: string
-        default: ""
-      fp_engines_url:
-        description: "Optional URL to Apple Music arm64-v8a .zip/.apk/.apks/.tar.gz containing libCoreADI.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
-        type: string
-        default: ""
+      runner:
+        description: "Runner label (macos-26 queues often; macos-15-intel is the fallback)"
+        type: choice
+        options: ["macos-26", "macos-15-intel", "macos-26-intel"]
+        default: "macos-26"
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}
+  group: package-${{ github.ref }}-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: true
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -53,16 +46,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/UniXNU
+          ref: e6363b89b1dfa90770da61033a337e2fd5e81680
           path: UniXNU
           submodules: recursive
+      - name: emit the configured /baseband ADT node (fuxi baseband step 1)
+        run: |
+          f=UniXNU/scripts/unixnu/devicetree.py
+          grep -q "for name in ('defaults', 'options', 'product', 'buttons'):" "$f"
+          sed -i '' "s/for name in ('defaults', 'options', 'product', 'buttons'):/for name in ('defaults', 'options', 'product', 'buttons', 'baseband'):/" "$f"
+          grep -q "'buttons', 'baseband'" "$f"
+      - name: update Adreno740 to upstream PR #37 (fabdf17)
+        run: |
+          git -C UniXNU/drivers/Adreno740 fetch --depth 1 origin fabdf173f4de125f4e5d09c961539658694e95f6
+          git -C UniXNU/drivers/Adreno740 checkout --detach fabdf173f4de125f4e5d09c961539658694e95f6
       - uses: actions/checkout@v4
         with:
           repository: Mrioosts/uefi-fuxi
           path: uefi-fuxi
           submodules: recursive
-      # kits/XnuPrelink comes from UniXNU/XnuPrelink through .gitmodules. Our fork adds
-      # UNIXNU_KLD_SLACK, which widens the native __KLD window so the modem + USB
-      # segments fit between __TEXT_EXEC and __DATA.va. Swap just this directory.
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcaBluetooth
+          ref: a47409377c4f150fa8a92e5c6199a1c9bb376e2b
+          path: QcaBluetooth
+      - name: select Xcode 26 if installed
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          X26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$X26" ]; then
+            echo "Selecting $X26"
+            sudo xcode-select -s "$X26"
+          fi
+          xcodebuild -version
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
@@ -71,14 +86,20 @@ jobs:
               command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
             done
           else
+            BREW_PREFIX="$(brew --prefix)"
+            # Intel images ship an older Homebrew that rejects the tap's cask syntax; update it first (12-10)
+            if [ "$(uname -m)" = x86_64 ]; then brew update; fi
+            brew tap blacktop/tap
+            brew trust blacktop/tap || true
             brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup openssl@3 blacktop/tap/ipsw
             {
               echo "$HOME/.cargo/bin"
-              echo "/opt/homebrew/opt/llvm/bin"
-              echo "/opt/homebrew/opt/lld/bin"
-              echo "/opt/homebrew/opt/bison/bin"
+              echo "$BREW_PREFIX/opt/rustup/bin"
+              echo "$BREW_PREFIX/opt/llvm/bin"
+              echo "$BREW_PREFIX/opt/lld/bin"
+              echo "$BREW_PREFIX/opt/bison/bin"
             } >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+            export PATH="$HOME/.cargo/bin:$BREW_PREFIX/opt/rustup/bin:$BREW_PREFIX/opt/llvm/bin:$BREW_PREFIX/opt/lld/bin:$BREW_PREFIX/opt/bison/bin:$PATH"
             rustup toolchain install 1.98.0 --profile minimal --component rust-src
             ok=1
             for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
@@ -86,9 +107,9 @@ jobs:
               command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
             done
             for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-as; do
-              [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+              [ -f "$BREW_PREFIX/opt/llvm/bin/$t" ] || [ -f "$BREW_PREFIX/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
             done
-            [ -f /opt/homebrew/opt/openssl@3/include/openssl/evp.h ] || { echo "missing openssl@3 headers"; ok=0; }
+            [ -f "$BREW_PREFIX/opt/openssl@3/include/openssl/evp.h" ] || { echo "missing openssl@3 headers"; ok=0; }
             [ "$ok" = 1 ]
           fi
       - name: platform seed
@@ -113,7 +134,7 @@ jobs:
               raise SystemExit('Set repository secret FUXI_A740_ZAP_MBN_B64 to the base64-encoded Xiaomi 13 a740_zap.mbn.')
           blob = base64.b64decode(raw_b64)
           expected_bytes = 12088
-          expected_sha = 'c6e6297e05dd3e97d65fa230d9a19064a6a387fec9628246ef819ff480efa282'
+          expected_sha = '4d6dc27cd353e5833e18c7566e0d7f8d91e2357eb99dac1ff4915d7a581ed587'
           actual_sha = hashlib.sha256(blob).hexdigest()
           if len(blob) != expected_bytes or actual_sha != expected_sha:
               raise SystemExit(f'FUXI_A740_ZAP_MBN_B64 mismatch: got {len(blob)} bytes sha256={actual_sha}, want {expected_bytes} bytes sha256={expected_sha}')
@@ -167,61 +188,20 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/wcn7850
           key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
-      - name: restore bluetooth firmware cache
+      - name: restore os launchd.plist cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
-          path: UniXNU-fuxi/.cache/firmware/qca
-          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
-      - name: restore appsync signer cache
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist
+          key: fuxi-os-launchd-plist-${{ inputs.os }}-v1
+      - name: restore os bluetooth cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
-          path: UniXNU/.cache/appsync-signer
-          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
-      - name: restore os assets cache
-        if: ${{ !inputs.root_image_only }}
-        uses: actions/cache@v4
-        with:
-          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
-          key: fuxi-os-assets-${{ inputs.os }}-v2
-      - name: check CoreADI fp-engines config
-        id: fp-engines-check
-        if: ${{ !inputs.root_image_only }}
-        env:
-          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
-        run: |
-          if [ -n "$FP_ENGINES_URL" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: restore unicorn ios arm64 cache
-        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
-        uses: actions/cache@v4
-        with:
-          path: UniXNU-fuxi/.cache/unicorn-ios
-          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
-      - name: build fuxi-fpengine and stage CoreADI libraries
-        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
-        working-directory: UniXNU-fuxi
-        env:
-          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          archive="$RUNNER_TEMP/fp-engines-archive"
-          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
-          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
-          else
-            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
-          fi
-          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
-          rm -f "$archive"
-          python3 scripts/build-fuxi-fpengine.py \
-            --cache-dir .cache/unicorn-ios \
-            --output "$RUNNER_TEMP/fuxi-fpengine"
+          path: |
+            UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-bt
+            UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-os-bt-${{ inputs.os }}-v1
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -230,13 +210,6 @@ jobs:
           if [ "${{ inputs.root_image }}" = "true" ]; then
             extra+=(--keep-dmg)
           fi
-          if [ -n "${{ inputs.absinthe_relay }}" ]; then
-            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
-          fi
-          if [ -f "$RUNNER_TEMP/fuxi-fpengine" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
-            extra+=(--fpengine-bin "$RUNNER_TEMP/fuxi-fpengine" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
-          fi
-          assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
             --unixnu ../UniXNU \
             --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
@@ -244,16 +217,12 @@ jobs:
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
             --target ios27 \
             --wifi \
-            --audio \
-            --camera \
-            --bluetooth \
-            --appsync \
-            --appleid \
             --os "${{ inputs.os }}" \
-            --os-launchd-plist "$assets/os-launchd.plist" \
-            --os-bluetoothd "$assets/bluetoothd" \
-            --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
-            --os-appsync-root "$assets/appsync" \
+            --os-launchd-plist "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist" \
+            --bluetooth \
+            --qca-bluetooth drivers/QcaBluetooth \
+            --os-bt-dir "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-bt" \
+            --appleid \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output
@@ -314,73 +283,6 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: enable usb debug serial mode
-        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
-        working-directory: UniXNU-fuxi
-        run: |
-          python3 - <<'PY'
-          import pathlib, tomllib
-          p = pathlib.Path('board.toml')
-          text = p.read_text()
-          old = '  "usb=1",\n'
-          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
-          if old not in text:
-              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
-          updated = text.replace(old, new, 1)
-          p.write_text(updated)
-          board = tomllib.loads(updated)
-          cmdline = ' '.join(board['payload']['kernel_args'])
-          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
-          if len(cmdline) >= 1000:
-              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
-          PY
-      # unixnu fetch (the platform seed step) runs `git submodule update`, which
-      # restores kits/XnuPrelink to the commit UniXNU pins, so any earlier patch is
-      # discarded. This step runs after every fetch and overwrites fileset_layout.py
-      # in place: the directory identity is unchanged, so the tree symlink that
-      # kernel.py:416 follows keeps resolving to the patched file.
-      - name: report native segment sizes before prelink
-        working-directory: UniXNU-fuxi
-        run: |
-          set -euo pipefail
-          K=../UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
-          test -f "$K" || { echo "no native kernel at $K"; exit 1; }
-          echo "native kernel: $(wc -c < "$K") bytes"
-          python3 - "$K" <<'PY'
-          import struct, sys
-          data = open(sys.argv[1],'rb').read()
-          def u32(o): return struct.unpack_from('<I', data, o)[0]
-          def u64(o): return struct.unpack_from('<Q', data, o)[0]
-          ncmds = u32(16); off = 32
-          print(f'{"segment":<20} {"vmsize":>14} {"filesize":>14} {"vmaddr":>18}')
-          total = 0
-          for _ in range(ncmds):
-              cmd = u32(off); csz = u32(off+4)
-              if cmd == 0x19:
-                  nm = data[off+8:off+24].split(b'\0')[0].decode('ascii','replace')
-                  va = u64(off+24); vs = u64(off+32); fs = u64(off+48)
-                  if vs:
-                      print(f'  {nm:<18} {vs:>14,} {fs:>14,} {va:#18x}')
-                      total += vs
-              off += csz
-          print(f'  total vmsize: {total:,} bytes ({total/1024/1024:.2f} MiB)')
-          PY
-          echo '--- kernelcache coalesced ranges ---'
-          python3 - ../UniXNU/out/ipsw/24A446/kernelcache.decompressed <<'PY'
-          import struct, sys
-          data = open(sys.argv[1],'rb').read()
-          def u32(o): return struct.unpack_from('<I', data, o)[0]
-          def u64(o): return struct.unpack_from('<Q', data, o)[0]
-          ncmds = u32(16); off = 32
-          for _ in range(ncmds):
-              cmd = u32(off); csz = u32(off+4)
-              if cmd == 0x19:
-                  nm = data[off+8:off+24].split(b'\0')[0].decode('ascii','replace')
-                  va = u64(off+24); vs = u64(off+32)
-                  if vs:
-                      print(f'  {nm:<20} {va:#18x} .. {va+vs:#18x}  {vs:>12,}')
-              off += csz
-          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -437,7 +339,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
+          name: images-${{ inputs.os }}
           retention-days: 7
           if-no-files-found: error
           path: |
