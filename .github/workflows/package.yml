@@ -65,12 +65,38 @@ jobs:
       # segments fit between __TEXT_EXEC and __DATA.va. Swap just this directory.
       - name: use the patched XnuPrelink
         run: |
+          set -euo pipefail
+          # The prelink step copies its kit from <tree>/kits/XnuPrelink (kernel.py:416),
+          # and that path is a symlink made when the tree is built. A tree restored from
+          # the xnu-tree cache still points at the upstream submodule, so patching only
+          # UniXNU/kits/XnuPrelink has no effect. Replace the directory and re-point
+          # every tree symlink that resolves to it.
+          PATCHED="$PWD/UniXNU/kits/XnuPrelink"
           rm -rf UniXNU/kits/XnuPrelink
           git clone --depth 1 https://github.com/mjq-3/XnuPrelink UniXNU/kits/XnuPrelink
           grep -q UNIXNU_KLD_SLACK UniXNU/kits/XnuPrelink/fileset_layout.py || {
             echo 'XnuPrelink patch missing: UNIXNU_KLD_SLACK not found' >&2; exit 1; }
-          python3 -c "import ast,sys; ast.parse(open('UniXNU/kits/XnuPrelink/fileset_layout.py').read())"
-          echo 'XnuPrelink patched: UNIXNU_KLD_SLACK available'
+          python3 -c "import ast; ast.parse(open('UniXNU/kits/XnuPrelink/fileset_layout.py').read())"
+
+          # re-point any tree that already exists (cache restore) at the patched copy
+          fixed=0
+          for tree in UniXNU/out/*/*/tree; do
+            [ -d "$tree/kits" ] || continue
+            for entry in "$tree"/kits/*; do
+              [ -L "$entry" ] || continue
+              target=$(readlink -f "$entry" 2>/dev/null || true)
+              case "$target" in
+                */kits/XnuPrelink)
+                  rm -f "$entry"
+                  ln -s "$PATCHED" "$entry"
+                  fixed=$((fixed+1))
+                  echo "re-pointed $entry"
+                  ;;
+              esac
+            done
+          done
+          echo "XnuPrelink patched: UNIXNU_KLD_SLACK available (tree symlinks fixed: $fixed)"
+          grep -c UNIXNU_KLD_SLACK "$PATCHED/fileset_layout.py"
       - name: tools
         run: |
           if [ "${{ inputs.root_image_only }}" = "true" ]; then
