@@ -54,10 +54,13 @@
 #define CBQ_CHANNELS 2u                /* qmux1, qmux2 */
 #define CBQ_INTERNAL CBQ_CHANNELS      /* clients the bridge itself holds */
 #define CBQ_MAX_SERVERS 64u
-#define CBQ_MAX_CLIENTS 64u
+/* 12-11: 128 as xigua's XIGUA_BB_QMUX_WIDE_CLIENTS; iOS 27 CommCenter opens 60+ clients at boot and cc9 ran out of 64. */
+#define CBQ_MAX_CLIENTS 128u
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
 
-static inline int cbq_private_service(uint32_t service) { return service >= 0xe1u && service <= 0xeau; }
+/* 12-11: MFSE (0x2c) is not on this modem either (cc7: CTL allocation refused with 0x1f), but CommCenter's FSModuleSync needs
+   a client of it for its RFS sync and resets the baseband after 9 s without one; the bridge answers it (as xigua does). */
+static inline int cbq_private_service(uint32_t service) { return (service >= 0xe1u && service <= 0xeau) || service == 0x2cu; }
 
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
 struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending; };
