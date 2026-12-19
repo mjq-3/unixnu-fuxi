@@ -203,6 +203,8 @@ jobs:
         working-directory: UniXNU-fuxi
         run: |
           git -C ../UniXNU/drivers/DarwinBoot checkout -q f4fda8138f421dad6c85c7911505c74f37c83478
+          grep -q 'ci-pin-f4fda81' ../UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S || printf '\n// ci-pin-f4fda81\n' >> ../UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S
+          git -C ../UniXNU/drivers/DarwinBoot status --short | head -3
           git -C ../UniXNU/drivers/DarwinBoot rev-parse --short HEAD
       - name: package
         if: ${{ !inputs.root_image_only }}
