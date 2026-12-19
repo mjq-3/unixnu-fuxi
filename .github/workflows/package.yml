@@ -228,12 +228,6 @@ jobs:
             --gpu-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --data-ramdisk "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr"
           cp "$RUNNER_TEMP/gpuaddon.json" "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/gpuaddon.json"
-      - name: full extras (NativeMetal, sensord)
-        if: ${{ !inputs.root_image_only }}
-        working-directory: UniXNU-fuxi
-        run: |
-          chmod +x scripts/build-full-extras.sh
-          bash scripts/build-full-extras.sh
       - name: root image
         if: ${{ inputs.root_image || inputs.root_image_only }}
         working-directory: UniXNU-fuxi
