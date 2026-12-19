@@ -199,6 +199,11 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: pin DarwinBoot to updated base
+        working-directory: UniXNU-fuxi
+        run: |
+          git -C ../UniXNU/drivers/DarwinBoot checkout -q f4fda8138f421dad6c85c7911505c74f37c83478
+          git -C ../UniXNU/drivers/DarwinBoot rev-parse --short HEAD
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
